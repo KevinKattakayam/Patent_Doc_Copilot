@@ -830,13 +830,15 @@ sequenceDiagram
     return mermaid
 
 
-def generate_all_diagrams(abstract: str, drawing_summary: str = "", claim_1_text: str = None) -> Dict[str, str]:
+def generate_all_diagrams(abstract: str, drawing_summary: str = "", claim_1_text: str = None,
+                          *, physical_output_dir: str = "generated_drawings") -> Dict[str, str]:
     """
     Generate all diagram types for a patent application.
     
     Args:
         abstract: Patent abstract text
         drawing_summary: Optional user-provided drawing summary describing figures
+        physical_output_dir: Directory for pre-CAD drawings when generated
         claim_1_text: CRITICAL - Claim 1 text for authoritative component extraction.
                      If provided, diagrams will use EXACTLY the components from Claim 1
                      to ensure Section 10(4)(c) compliance (Claims ↔ Drawings consistency).
@@ -905,7 +907,9 @@ def generate_all_diagrams(abstract: str, drawing_summary: str = "", claim_1_text
     # If invention is PHYSICAL, generate actual structural drawings
     if invention_type == "physical" and PHYSICAL_DRAWING_AVAILABLE:
         try:
-            physical_result = generate_physical_drawings(abstract, claim_1_text, components)
+            physical_result = generate_physical_drawings(
+                abstract, claim_1_text, components, output_dir=physical_output_dir
+            )
             if physical_result.get("success"):
                 result["physical_drawings"] = physical_result["drawings"]
                 result["physical_brief_description"] = physical_result.get("brief_description", "")

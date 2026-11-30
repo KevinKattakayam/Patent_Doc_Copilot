@@ -27,7 +27,9 @@ from reportlab.lib.enums import TA_JUSTIFY, TA_CENTER, TA_LEFT
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak, Image as RLImage
 from reportlab.lib import colors
 from datetime import datetime
-from typing import Dict, Optional, List
+from typing import BinaryIO, Dict, Optional, List, Union
+from xml.sax.saxutils import escape
+from patent_validator import figure_labels
 import os
 
 
@@ -110,23 +112,23 @@ class IPOPatentPDFGenerator:
     def create_patent_pdf(
         self,
         sections: Dict[str, str],
-        output_path: str = "patent_ipo_format.pdf",
+        output_path: Union[str, BinaryIO] = "patent_ipo_format.pdf",
         applicant_name: str = "",
         inventor_name: str = "",
         diagram_paths: List[str] = None
-    ) -> str:
+    ) -> Union[str, BinaryIO]:
         """
         Create IPO-compliant patent PDF with diagrams.
         
         Args:
             sections: Dict with all patent sections
-            output_path: Output file path
+            output_path: Output file path or writable binary stream
             applicant_name: Applicant name
             inventor_name: Inventor name
             diagram_paths: List of paths to diagram images
         
         Returns:
-            Path to generated PDF
+            Output path or stream
         """
         doc = SimpleDocTemplate(
             output_path,
@@ -151,21 +153,21 @@ class IPOPatentPDFGenerator:
         # Title
         title = sections.get("Title", "[TITLE NOT PROVIDED]")
         story.append(Paragraph("<b>TITLE OF THE INVENTION</b>", self.styles['SectionHeader']))
-        story.append(Paragraph(title.upper(), self.styles['PatentTitle']))
+        story.append(Paragraph(escape(title.upper()), self.styles['PatentTitle']))
         story.append(Spacer(1, 0.3*inch))
         
         # Applicant/Inventor Info
         if applicant_name:
-            story.append(Paragraph(f"<b>Applicant:</b> {applicant_name}", self.styles['PatentBody']))
+            story.append(Paragraph(f"<b>Applicant:</b> {escape(applicant_name)}", self.styles['PatentBody']))
         if inventor_name:
-            story.append(Paragraph(f"<b>Inventor:</b> {inventor_name}", self.styles['PatentBody']))
+            story.append(Paragraph(f"<b>Inventor:</b> {escape(inventor_name)}", self.styles['PatentBody']))
         
         story.append(PageBreak())
         
         # ========== ABSTRACT PAGE ==========
         story.append(Paragraph("<b>ABSTRACT</b>", self.styles['SectionHeader']))
         abstract = sections.get("Abstract", "[ABSTRACT NOT PROVIDED]")
-        story.append(Paragraph(abstract, self.styles['AbstractText']))
+        story.append(Paragraph(escape(abstract), self.styles['AbstractText']))
         story.append(PageBreak())
         
         # ========== SPECIFICATION SECTIONS ==========
@@ -191,7 +193,7 @@ class IPOPatentPDFGenerator:
             for para in paragraphs:
                 if para.strip():
                     clean_para = para.strip().replace('\n', ' ')
-                    story.append(Paragraph(clean_para, self.styles['PatentBody']))
+                    story.append(Paragraph(escape(clean_para), self.styles['PatentBody']))
             
             story.append(Spacer(1, 0.2*inch))
         
@@ -205,8 +207,8 @@ class IPOPatentPDFGenerator:
         claims = sections.get("Claims", "[CLAIMS NOT PROVIDED]")
         claim_lines = claims.strip().split('\n')
         for line in claim_lines:
-            if line.strip():
-                story.append(Paragraph(line.strip(), self.styles['ClaimText']))
+            if line.strip() and line.strip().upper() != "WE CLAIM:":
+                story.append(Paragraph(escape(line.strip()), self.styles['ClaimText']))
         
         # ========== DRAWING SHEETS (New Pages) ==========
         if diagram_paths:
@@ -224,7 +226,7 @@ class IPOPatentPDFGenerator:
                         
                         # Figure caption
                         fig_name = os.path.basename(diagram_path).replace('.png', '').replace('_', ' ').title()
-                        story.append(Paragraph(f"<b>Figure {fig_num}:</b> {fig_name}", self.styles['FigureCaption']))
+                        story.append(Paragraph(f"<b>Figure {fig_num}:</b> {escape(fig_name)}", self.styles['FigureCaption']))
                         story.append(Spacer(1, 0.3*inch))
                         
                         fig_num += 1
@@ -232,26 +234,14 @@ class IPOPatentPDFGenerator:
                         story.append(Paragraph(f"[Figure {fig_num} - Error loading image]", self.styles['FigureCaption']))
                         fig_num += 1
         else:
-            # No diagrams provided - check Brief Description for figure count and add placeholders
-            brief_desc = sections.get("Brief Description of the Drawings", "")
-            if brief_desc:
-                import re
-                figure_matches = re.findall(r'Figure\s+(\d+)', brief_desc, re.IGNORECASE)
-                if figure_matches:
-                    story.append(PageBreak())
-                    story.append(Paragraph("<b>DRAWING SHEETS</b>", self.styles['SectionHeader']))
-                    story.append(Spacer(1, 0.3*inch))
-                    story.append(Paragraph("<i>Note: Please insert drawings below. Placeholders are provided based on your Brief Description of the Drawings.</i>", self.styles['PatentBody']))
-                    story.append(Spacer(1, 0.3*inch))
-                    
-                    max_fig = max(int(m) for m in figure_matches)
-                    for fig_num in range(1, max_fig + 1):
-                        # Create placeholder box
-                        story.append(Spacer(1, 0.5*inch))
-                        story.append(Paragraph(f"<b>[INSERT FIGURE {fig_num} DRAWING HERE]</b>", self.styles['SectionHeader']))
-                        story.append(Spacer(1, 2*inch))  # Space for drawing
-                        story.append(Paragraph(f"<b>Figure {fig_num}</b>", self.styles['FigureCaption']))
-                        story.append(Spacer(1, 0.3*inch))
+            labels = figure_labels(sections.get("Brief Description of the Drawings") or "")
+            if labels:
+                story.append(PageBreak())
+                story.append(Paragraph("<b>DRAWING SHEETS</b>", self.styles['SectionHeader']))
+                for label in labels:
+                    story.append(Spacer(1, 0.5*inch))
+                    story.append(Paragraph(f"<b>[INSERT FIGURE {label} DRAWING HERE]</b>", self.styles['SectionHeader']))
+                    story.append(Spacer(1, 2*inch))
         
         # ========== FOOTER ==========
         story.append(Spacer(1, 0.5*inch))
@@ -263,26 +253,35 @@ class IPOPatentPDFGenerator:
         if applicant_name:
             story.append(Spacer(1, 0.3*inch))
             story.append(Paragraph(f"Signature: _______________________", self.styles['PageHeader']))
-            story.append(Paragraph(f"Applicant: {applicant_name}", self.styles['PageHeader']))
+            story.append(Paragraph(f"Applicant: {escape(applicant_name)}", self.styles['PageHeader']))
         
         # Build PDF
         doc.build(story)
         return output_path
 
 
-def create_patent_pdf(sections: Dict[str, str], output_path: str = "generated_patent.pdf", diagram_paths: List[str] = None) -> str:
+def create_patent_pdf(
+    sections: Dict[str, str],
+    output_path: Union[str, BinaryIO] = "generated_patent.pdf",
+    diagram_paths: List[str] = None,
+    *,
+    applicant_name: str = "",
+    inventor_name: str = "",
+) -> Union[str, BinaryIO]:
     """Convenience function to create IPO-compliant PDF."""
     generator = IPOPatentPDFGenerator()
-    return generator.create_patent_pdf(sections, output_path, diagram_paths=diagram_paths)
+    return generator.create_patent_pdf(
+        sections, output_path, applicant_name, inventor_name, diagram_paths
+    )
 
 
 def create_patent_docx(
     sections: Dict[str, str],
-    output_path: str = "patent_ipo_format.docx",
+    output_path: Union[str, BinaryIO] = "patent_ipo_format.docx",
     applicant_name: str = "",
     inventor_name: str = "",
     diagram_paths: List[str] = None
-) -> str:
+) -> Union[str, BinaryIO]:
     """
     Create IPO-compliant patent DOCX document with diagrams.
     """
@@ -419,7 +418,7 @@ def create_patent_docx(
     
     claims_content = sections.get("Claims", "[CLAIMS]")
     for line in claims_content.strip().split('\n'):
-        if line.strip():
+        if line.strip() and line.strip().upper() != "WE CLAIM:":
             claim_para = doc.add_paragraph()
             claim_para.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
             claim_run = claim_para.add_run(line.strip())

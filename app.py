@@ -1,7 +1,9 @@
 import streamlit as st
 import os
-from docx.shared import Inches, Pt
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+import re
+from io import BytesIO
+from tempfile import TemporaryDirectory, mkdtemp
+from urllib.parse import quote_plus
 
 # ------------ PAGE CONFIG (Must be first) ---------------
 st.set_page_config(
@@ -103,42 +105,75 @@ from generate_summary_of_drawings import generate_drawing_descriptions as genera
 from generate_industrial_applicability import generate_industrial_applicability
 from generate_objects import generate_objects_of_invention
 from ipc_classifier import classify_cpc as classify_ipc
-from export_to_pdf import create_patent_pdf
-from prior_art_checker import check_prior_art, format_prior_art_report
+from export_to_pdf import create_patent_pdf, create_patent_docx
 from generate_diagrams import generate_all_diagrams, get_figure_descriptions
-from patent_drawing_generator import generate_patent_drawings, DrawingType
+from patent_drawing_generator import generate_patent_drawings
 from patent_image_generator import PatentImageGenerator, extract_components_for_images
-from patent_validator import PatentValidator, validate_abstract_live, validate_title_live, get_section_checklist
+from patent_validator import PatentValidator, get_section_checklist, numbered_claims
+
+
+SPECIFICATION_SECTIONS = {
+    "title": "Title",
+    "field_of_invention": "Field of the Invention",
+    "background": "Background of the Invention",
+    "objects_of_invention": "Objects of the Invention",
+    "summary": "Summary of the Invention",
+    "brief_description": "Brief Description of the Drawings",
+    "detailed_description": "Detailed Description of the Invention",
+    "industrial_applicability": "Industrial Applicability",
+    "claims": "Claims",
+}
+
+
+def new_drawing_directory():
+    if "drawing_workspace" not in st.session_state:
+        st.session_state.drawing_workspace = TemporaryDirectory(prefix="patentdoc-")
+    return mkdtemp(dir=st.session_state.drawing_workspace.name)
+
+
+def first_claim(claims):
+    return next((text for number, text in numbered_claims(claims) if number == 1), None)
+
+
+def clear_abstract_enhancement():
+    for key in ("enhanced_abstract", "enhance_result", "enhancement_source"):
+        st.session_state.pop(key, None)
+
+
+def clear_drawing_workspace():
+    workspace = st.session_state.pop("drawing_workspace", None)
+    if workspace is not None:
+        workspace.cleanup()
+
+
+def save_draft_section(section_key):
+    st.session_state[section_key] = st.session_state.section_editor_text.strip()
 
 # -------------- PROFESSIONAL HEADER ------------------
 st.markdown("""
 <div class="main-header">
     <h1>📝 PatentDoc Co-Pilot</h1>
-    <p>Enterprise-Level IPO-Compliant Patent Drafting System</p>
+    <p>AI-assisted patent drafting for Indian patent applications</p>
 </div>
 """, unsafe_allow_html=True)
 
 with st.expander("⚠️ Legal Disclaimer & AI Usage Notice", expanded=False):
     st.markdown("""
-    This tool uses local AI language models (Phi-3, Llama.cpp, etc.) to help draft patent documents.
+    Drafting sends invention text to the configured AI provider. Prior-art search and IPC classification can also send invention text or search terms to external services.
 
-    ⚠️ **Warning:** The AI-generated content may contain factual errors, legal inaccuracies, or formatting that does not comply with Indian Patent Office (IPO) guidelines.
-    Always consult a qualified **patent attorney** before relying on the generated material for filing or legal use.
-
-    📜 **Model License Notice:** The underlying LLMs (e.g., Phi-3) are subject to their respective open-source licenses.
-
-    🔍 **Responsibility Disclaimer:** This app is a research prototype. It is **not** a substitute for professional legal services or patent counsel.
+    Have a qualified patent professional review the draft, citations, drawings, and forms before filing.
     """)
 
 # ---------------- MAIN INPUT FIELDS ---------------------
-abstract = st.text_area("📄 Enter Invention Abstract", height=200, 
-                        help="Enter your invention description - it will be enhanced to IPO format")
-st.session_state["abstract_input"] = abstract
+abstract = st.text_area("📄 Enter Invention Abstract", height=200, key="raw_abstract").strip()
+st.caption("Changing the active abstract starts a new draft. Download any work you want to keep before changing it.")
+
+if st.session_state.get("enhancement_source") != abstract:
+    clear_abstract_enhancement()
 
 # Enhance Abstract Button
-col_enhance, col_info = st.columns([1, 3])
-with col_enhance:
-    enhance_clicked = st.button("✨ Enhance to IPO Format", help="Convert rough description to proper IPO abstract")
+enhance_clicked = st.button("✨ Enhance to IPO Format", disabled=not abstract,
+                            help="Rewrite the invention description as a patent abstract.")
 
 if enhance_clicked and abstract:
     with st.spinner("🔄 Enhancing abstract to IPO format..."):
@@ -149,7 +184,7 @@ if enhance_clicked and abstract:
             if result["status"] == "success" or result["status"] == "needs_review":
                 st.session_state["enhanced_abstract"] = result["enhanced_abstract"]
                 st.session_state["enhance_result"] = result
-                st.rerun()  # Rerun to show the result
+                st.session_state["enhancement_source"] = abstract
             else:
                 st.error(f"❌ Enhancement failed: {result.get('message', 'Unknown error')}")
         except Exception as e:
@@ -174,31 +209,27 @@ if st.session_state.get("enhance_result") and st.session_state.get("enhanced_abs
             st.warning(f"⚠️ {w}")
     
     # Clear button
-    if st.button("🔄 Use Original Abstract Instead", key="clear_enhanced"):
-        st.session_state["enhanced_abstract"] = None
-        st.session_state["enhance_result"] = None
-        st.rerun()
+    st.button("🔄 Use Original Abstract Instead", on_click=clear_abstract_enhancement)
     st.divider()
 
 # Use enhanced abstract if available
-if st.session_state.get("enhanced_abstract"):
-    abstract = st.session_state["enhanced_abstract"]
+abstract = st.session_state.get("enhanced_abstract") or abstract
 
-# Live Abstract Word Count Validation
+# Live validation and export use the same active abstract.
 if abstract:
-    word_count = PatentValidator.count_words(abstract)
-    if word_count > 250:
-        st.error(f"❌ Abstract: {word_count}/250 words - **Too long!** Reduce by {word_count - 250} words.")
-    elif word_count < 50:
-        st.warning(f"⚠️ Abstract: {word_count}/250 words - Consider adding more detail (100-250 recommended)")
+    validation = PatentValidator.validate_abstract(abstract)
+    if not validation.is_valid:
+        st.error(validation.message)
+    elif validation.details:
+        st.warning(validation.message)
     else:
-        st.success(f"✅ Abstract: {word_count}/250 words")
+        st.success(validation.message)
 
-drawing_summary = st.text_area("🎨 Enter Drawing Summary (optional)", height=150)
+drawing_summary = st.text_area("🎨 Enter Drawing Summary (optional)", height=150, key="drawing_summary")
 
 # ---------------- APPLICANT/INVENTOR DETAILS (for IPO Forms) --------------------
 with st.expander("📋 Applicant & Inventor Details (for IPO Forms 1, 3, 5)", expanded=False):
-    st.info("💡 Fill these details to generate complete IPO filing forms")
+    st.info("Enter these details to populate the draft form templates.")
     
     col_app, col_inv = st.columns(2)
     
@@ -228,146 +259,95 @@ with st.expander("📋 Applicant & Inventor Details (for IPO Forms 1, 3, 5)", ex
             inventor_nationality = st.selectbox("Inventor Nationality", 
                                                 ["INDIAN", "FOREIGN"], key="inventor_nationality")
     
-    # Store in session state
-    st.session_state["applicant_details"] = {
-        "name": applicant_name if 'applicant_name' in dir() else "",
-        "address": applicant_address if 'applicant_address' in dir() else "",
-        "nationality": applicant_nationality if 'applicant_nationality' in dir() else "INDIAN",
-        "category": applicant_category if 'applicant_category' in dir() else "NATURAL PERSON"
-    }
-    st.session_state["inventor_details"] = {
-        "name": inventor_name if 'inventor_name' in dir() else "",
-        "address": inventor_address if 'inventor_address' in dir() else "",
-        "nationality": inventor_nationality if 'inventor_nationality' in dir() else "INDIAN"
-    }
-
 # ----------------- SESSION STATE INIT -------------------
-for key in [
-    "title", "claims", "summary", "field_of_invention",
-    "background","objects_of_invention", "detailed_description", "brief_description", 
-    "summary_drawings", "diagrams", "ipc_result", "prior_art_result",
-    "image_components", "image_prompts", "generated_images"
-]:
-    if key not in st.session_state:
-        st.session_state[key] = ""
+draft_fields = (
+    *SPECIFICATION_SECTIONS,
+    "summary_drawings", "diagrams", "ipc_result",
+    "prior_art_result", "image_prompts",
+)
+if st.session_state.get("active_abstract") != abstract:
+    for key in (*draft_fields, "component_registry", "physical_drawings",
+                "programmatic_diagrams", "export_files",
+                "filing_forms", "verification_report", "editor_baseline", "section_editor_text"):
+        st.session_state.pop(key, None)
+    clear_drawing_workspace()
+    st.session_state.active_abstract = abstract
+for key in draft_fields:
+    st.session_state.setdefault(key, "")
 
-# ------------------- PRIOR ART CHECK (INDIAN FOCUS) -------------------
+# ------------------- PRIOR ART SEARCH -------------------
 st.markdown("---")
-st.subheader("🔍 Step 1: Prior Art Check (Before Drafting)")
-st.info("💡 **Recommended:** Check for similar Indian patents before drafting to ensure novelty.")
+st.subheader("🔍 Prior-Art Search")
+st.caption("Open the cited publications to compare them with your invention. Use InPASS to search Indian publications directly.")
 
-col1, col2 = st.columns([2, 1])
-with col1:
-    # Regular API-based search
-    if st.button("🔍 Quick Search (API)", type="secondary"):
-        if abstract:
-            with st.spinner("🔎 Searching patent databases via APIs..."):
-                try:
-                    from prior_art_checker import check_prior_art, format_prior_art_report
-                    results = check_prior_art(abstract)
-                    st.session_state.prior_art_result = results
-                    st.success("✅ Quick Search Complete!")
-                except Exception as e:
-                    st.error(f"❌ Search failed: {e}")
-        else:
-            st.warning("⚠️ Please enter an abstract first.")
-    
-    # Multi-Agent Deep Analysis
-    if st.button("🤖 Deep Analysis (5 Agents)", type="primary"):
-        if abstract:
-            with st.spinner("🤖 Running 5-Agent CrewAI Analysis (2-3 minutes)..."):
-                try:
-                    # First get API results
-                    from prior_art_checker import check_prior_art
-                    api_results = check_prior_art(abstract)
-                    
-                    # Then run multi-agent analysis
-                    from prior_art_multi_agent import analyze_prior_art_with_agents, format_agent_report
-                    agent_results = analyze_prior_art_with_agents(abstract, api_results)
-                    
-                    # Combine results
-                    combined = {
-                        **api_results,
-                        "multi_agent_analysis": agent_results.get("full_analysis", ""),
-                        "agent_recommendation": agent_results.get("recommendation", ""),
-                        "analysis_type": "multi_agent"
-                    }
-                    st.session_state.prior_art_result = combined
-                    st.success("✅ 5-Agent Deep Analysis Complete!")
-                    st.balloons()
-                except Exception as e:
-                    st.error(f"❌ Multi-agent analysis failed: {e}")
-        else:
-            st.warning("⚠️ Please enter an abstract first.")
+quick_col, review_col = st.columns(2)
+with quick_col:
+    quick_search = st.button("🔍 Quick Search (API)", disabled=not abstract)
+with review_col:
+    deep_review = st.button("Compare Publications", disabled=not abstract)
 
-with col2:
-    st.markdown("""
-    **This checks:**
-    - 🇮🇳 Indian patents (via InPASS)
-    - 🌍 Global patents
-    - 📊 Novelty assessment
-    """)
+if quick_search or deep_review:
+    from prior_art_checker import check_prior_art
 
-if st.session_state.get('prior_art_result'):
+    try:
+        with st.spinner("Searching for publications..." if quick_search else "Comparing publication records..."):
+            if quick_search or not st.session_state.prior_art_result:
+                st.session_state.prior_art_result = check_prior_art(abstract)
+            if deep_review:
+                from prior_art_multi_agent import analyze_prior_art_with_agents
+
+                results = st.session_state.prior_art_result
+                comparison = analyze_prior_art_with_agents(abstract, results)
+                confirmed = comparison["patents_found"]
+                confirmed_ids = {p["patent_number"].replace(" ", "").upper() for p in confirmed}
+                leads = [
+                    p for p in results["patents_found"]
+                    if not p.get("verified") and p["patent_number"].replace(" ", "").upper() not in confirmed_ids
+                ]
+                st.session_state.prior_art_result = {
+                    **results,
+                    "patents_found": confirmed + leads,
+                    "comparison": comparison["full_analysis"],
+                }
+    except Exception as e:
+        st.error(f"Prior-art review failed: {e}")
+
+if st.session_state.prior_art_result:
+    from prior_art_checker import format_prior_art_report
+
     results = st.session_state.prior_art_result
-    
-    # Check if multi-agent analysis was used
-    is_multi_agent = results.get('analysis_type') == 'multi_agent'
-    
-    if is_multi_agent:
-        st.markdown("### 🤖 Multi-Agent Analysis Result")
-        recommendation = results.get('agent_recommendation', 'N/A')
-        if "PROCEED" in recommendation.upper():
-            st.success(recommendation)
-        elif "DO NOT" in recommendation.upper():
-            st.error(recommendation)
-        else:
-            st.warning(recommendation)
-        
-        with st.expander("📊 Full 5-Agent Analysis", expanded=True):
-            st.markdown(results.get('multi_agent_analysis', 'No analysis available'))
-    
-    # Display novelty assessment prominently
-    st.markdown("### 📊 Novelty Assessment")
-    novelty = results.get('novelty_assessment', '')
-    novelty_score = results.get('novelty_score', 50)
-    risk_level = results.get('risk_level', 'MEDIUM')
-    
-    # Display score with color coding
-    if novelty_score >= 70 or risk_level == "LOW":
-        st.success(f"🟢 **Novelty Score: {novelty_score}/100** | Risk: {risk_level}")
-    elif novelty_score >= 40 or risk_level == "MEDIUM":
-        st.warning(f"🟡 **Novelty Score: {novelty_score}/100** | Risk: {risk_level}")
-    else:
-        st.error(f"🔴 **Novelty Score: {novelty_score}/100** | Risk: {risk_level}")
-    
-    if novelty:
-        st.info(novelty)
-    
-    # Analysis
-    analysis = results.get('analysis', '')
-    if analysis:
-        with st.expander("📝 Detailed Analysis", expanded=True):
-            st.markdown(analysis)
-    
-    # Similar Patents Found
-    patents = results.get('patents_found', [])
-    if patents:
-        st.markdown("### 📑 Similar Patents Found")
-        for i, p in enumerate(patents[:6], 1):
-            sim_score = p.get('similarity_score', 0)
-            emoji = "🔴" if sim_score > 70 else "🟡" if sim_score > 40 else "🟢"
-            with st.expander(f"{emoji} {p.get('patent_number', 'N/A')} ({sim_score}% similar)", expanded=False):
-                st.markdown(f"**Title:** {p.get('title', 'N/A')}")
-                st.markdown(f"**Source:** {p.get('source', 'N/A')}")
-                link = p.get('link', '')
-                if link:
-                    st.markdown(f"[🔗 View Patent]({link})")
-    
+    patents = results.get("patents_found", [])
+    confirmed_count = sum(bool(p.get("verified")) for p in patents)
+    st.markdown("### Publication Records")
+    st.write(f"Confirmed publication records: {confirmed_count} · Unconfirmed leads: {len(patents) - confirmed_count}")
+    if not patents:
+        st.info(results.get("analysis") or "The available sources returned no references.")
+
+    for patent in patents:
+        state = "Publication confirmed" if patent.get("verified") else "Unconfirmed lead"
+        score = patent.get("similarity_score")
+        score_label = f" · {score:.0f}% text similarity" if score is not None else ""
+        with st.expander(f"{patent.get('patent_number', 'Unknown')} · {state}{score_label}"):
+            st.write(patent.get("title", ""))
+            st.caption(f"Source: {patent.get('source', 'Unknown')}")
+            if patent.get("abstract"):
+                st.write(patent["abstract"])
+            link = patent.get("url") or patent.get("link") or ""
+            if link.startswith(("https://", "http://")):
+                st.markdown(f"[🔗 View Patent]({link})")
+
+    if results.get("comparison"):
+        with st.expander("Technical Comparison", expanded=True):
+            st.markdown(results["comparison"])
+    st.download_button(
+        "Download Prior-Art Report", format_prior_art_report(results),
+        file_name="prior_art_report.txt", mime="text/plain",
+    )
+
     # IPC Codes
     ipc_codes = results.get('ipc_codes', results.get('ipc_codes_suggested', []))
     if ipc_codes:
-        st.markdown("### 📋 IPC Codes for IPO Filing")
+        st.markdown("### 📋 Suggested IPC Codes")
         st.code(" | ".join(ipc_codes))
     
     # Recommendations
@@ -384,7 +364,7 @@ if st.session_state.get('prior_art_result'):
     
     # Generate pre-filled search URLs
     search_terms = results.get('search_terms_used', [])
-    query = "+".join(search_terms[:6]) if search_terms else "patent+search"
+    query = quote_plus(" ".join(search_terms[:6]) or "patent search")
     
     # Row 1: Official Indian Patent Office
     st.markdown("#### 🇮🇳 Indian Patent Office (IPO)")
@@ -539,8 +519,26 @@ if st.session_state.get('prior_art_result'):
 
 st.markdown("---")
 
-# ===================== ENTERPRISE: GENERATE ALL SECTIONS =====================
-st.markdown("## 🚀 Enterprise Mode: One-Click Generation")
+def draft_detailed_description(abstract, drawing_summary):
+    return generate_detailed_description(
+        abstract=abstract,
+        claims=st.session_state.claims,
+        drawing_summary=drawing_summary,
+        field_of_invention=st.session_state.field_of_invention,
+        background=st.session_state.background,
+        objects=st.session_state.objects_of_invention,
+        component_registry=st.session_state.get("component_registry"),
+    )
+
+
+def draft_brief_description(abstract, drawing_summary):
+    if st.session_state.diagrams and not drawing_summary.strip():
+        return get_figure_descriptions(st.session_state.diagrams)
+    return generate_brief_description(abstract, figure_descriptions=drawing_summary)
+
+
+# ------------------- BATCH GENERATION -------------------
+st.markdown("## 🚀 Generate a Patent Draft")
 
 col_gen1, col_gen2 = st.columns(2)
 
@@ -549,101 +547,60 @@ with col_gen1:
         if not abstract:
             st.warning("Please enter an abstract first.")
         else:
-            progress_bar = st.progress(0, text="Creating unified component registry...")
-            
-            # CREATE UNIFIED REGISTRY ONCE - This ensures consistent reference numerals across ALL sections
-            # User's reference numerals from drawing_summary take PRIORITY
+            progress_bar = st.progress(0, text="Creating component registry...")
             try:
                 registry = create_unified_registry(abstract, drawing_summary)
-                st.session_state.component_registry = registry.to_dict()
-                user_refs_count = len([k for k,v in registry.components.items() if v in [10,15,20,25,30,35,40,45,50]])
-                st.success(f"✅ Component registry created: {len(registry.components)} components (including {user_refs_count} from your drawing summary)")
             except Exception as e:
-                st.warning(f"⚠️ Registry creation warning: {e}. Using defaults.")
+                st.warning(f"Component extraction failed: {e}. Using the fallback registry.")
                 registry = ComponentRegistry()
                 registry._create_fallback_components(abstract)
-                st.session_state.component_registry = registry.to_dict()
-            
-            progress_bar.progress(0.05, text="Starting generation...")
-            
+            st.session_state.component_registry = registry.to_dict()
+
             sections = [
-                ("Title", generate_title_from_abstract),
-                ("Claims", generate_claims_from_abstract),
-                ("Summary", summarize_abstract),
-                ("Field of Invention", generate_field_of_invention),
-                ("Background", generate_background_locally),
-                ("Objects", generate_objects_of_invention),
-                ("Brief Description", generate_brief_description),
-                ("Industrial Applicability", generate_industrial_applicability),
+                ("Title", "title", lambda: generate_title_from_abstract(abstract)),
+                ("Claims", "claims", lambda: generate_claims_from_abstract(
+                    abstract, component_registry=st.session_state.component_registry
+                )),
+                ("Summary", "summary", lambda: summarize_abstract(abstract)),
+                ("Field of the Invention", "field_of_invention", lambda: generate_field_of_invention(abstract)),
+                ("Background", "background", lambda: generate_background_locally(abstract)),
+                ("Objects", "objects_of_invention", lambda: generate_objects_of_invention(abstract)),
+                ("Brief Description of the Drawings", "brief_description", lambda: draft_brief_description(abstract, drawing_summary)),
+                ("Industrial Applicability", "industrial_applicability", lambda: generate_industrial_applicability(
+                    abstract, field_of_invention=st.session_state.field_of_invention
+                )),
+                ("Detailed Description", "detailed_description", lambda: draft_detailed_description(abstract, drawing_summary)),
             ]
-            
-            total = len(sections) + 1  # +1 for detailed description
-            
-            for i, (name, func) in enumerate(sections):
-                progress_bar.progress((i / total), text=f"Generating {name}...")
+
+            review = []
+            failed = []
+            for index, (name, key, generate) in enumerate(sections):
+                progress_bar.progress(index / len(sections), text=f"Generating {name}...")
                 try:
-                    result = func(abstract)
-                    key = name.lower().replace(" ", "_").replace("of_", "of_")
-                    
-                    # Handle different return types
-                    if isinstance(result, dict):
-                        value = result.get("text", result.get("title", result.get(key, str(result))))
-                    else:
-                        value = str(result) if result else ""
-                    
-                    # Store in correct session state key
-                    if name == "Title":
-                        st.session_state.title = value
-                    elif name == "Claims":
-                        # Claims need registry for consistent numerals - generate separately
-                        claims_result = generate_claims_from_abstract(
-                            abstract,
-                            component_registry=st.session_state.get("component_registry")
-                        )
-                        st.session_state.claims = claims_result if isinstance(claims_result, str) else claims_result.get("text", str(claims_result))
-                    elif name == "Summary":
-                        st.session_state.summary = value
-                    elif name == "Field of Invention":
-                        st.session_state.field_of_invention = value
-                    elif name == "Background":
-                        st.session_state.background = value
-                    elif name == "Objects":
-                        st.session_state.objects_of_invention = value
-                    elif name == "Brief Description":
-                        st.session_state.brief_description = value
-                    elif name == "Industrial Applicability":
-                        st.session_state.industrial_applicability = value
-                        
+                    if key == "detailed_description" and "Claims" in failed:
+                        raise ValueError("Generate claims first.")
+                    result = generate()
+                    value = result.get("title" if key == "title" else "text", "") if isinstance(result, dict) else result
+                    if not isinstance(value, str) or not value.strip():
+                        raise ValueError("The generator returned no text.")
+                    st.session_state[key] = value
+                    if isinstance(result, dict) and result.get("valid") is False:
+                        review.append(name)
                 except Exception as e:
-                    st.warning(f"⚠️ {name} generation failed: {e}")
-            
-            # Generate Detailed Description (needs claims and registry for consistent numerals)
-            progress_bar.progress(0.9, text="Generating Detailed Description (this takes longer)...")
-            try:
-                claims = st.session_state.get("claims", "")
-                result = generate_detailed_description(
-                    abstract=abstract,
-                    claims=claims,
-                    drawing_summary=drawing_summary,
-                    field_of_invention=st.session_state.get("field_of_invention", ""),
-                    background=st.session_state.get("background", ""),
-                    objects=st.session_state.get("objects_of_invention", ""),
-                    component_registry=st.session_state.get("component_registry")  # Pass unified registry
-                )
-                if isinstance(result, dict):
-                    st.session_state.detailed_description = result.get("text", "")
-                else:
-                    st.session_state.detailed_description = str(result)
-            except Exception as e:
-                st.warning(f"⚠️ Detailed Description failed: {e}")
-            
-            progress_bar.progress(1.0, text="✅ All sections generated!")
-            st.success("✅ All patent sections generated! Scroll down to review.")
-            st.balloons()
+                    failed.append(name)
+                    st.warning(f"{name} generation failed: {e}")
+
+            progress_bar.progress(1.0, text="Draft generation finished.")
+            if failed:
+                st.warning(f"Generated {len(sections) - len(failed)} of {len(sections)} sections. Retry the failed sections below.")
+            else:
+                st.success("All nine draft sections generated. Scroll down to review.")
+            if review:
+                st.warning(f"Generator checks flagged these sections for review: {', '.join(review)}")
 
 with col_gen2:
     st.info("""
-    **Enterprise One-Click generates:**
+    **Batch generation drafts:**
     - Title (≤15 words)
     - Claims (IPO format)
     - Summary
@@ -657,10 +614,8 @@ with col_gen2:
 
 st.markdown("---")
 
-# ------------------- GENERATION BUTTONS -----------------
-# ------------------- GENERATION BUTTONS (FIXED) -----------------
-# ------------------- GENERATION BUTTONS (FIXED) -----------------
-if st.button("📌 Generate Title"):
+# ------------------- INDIVIDUAL SECTIONS -----------------
+if st.button("📌 Generate Title", disabled=not abstract):
     with st.spinner("Generating title..."):
         try:
             result = generate_title_from_abstract(abstract)
@@ -688,7 +643,7 @@ if st.session_state.title:
             st.success(f"✅ Title: {title_word_count}/15 words - IPO compliant")
 
 
-if st.button("🔖 Generate Claims"):
+if st.button("🔖 Generate Claims", disabled=not abstract):
     with st.spinner("Generating claims..."):
         try:
             # Use unified registry for consistent reference numerals
@@ -709,7 +664,7 @@ if st.session_state.claims:
         st.write(st.session_state.claims)
 
 
-if st.button("🧷 Generate Summary"):
+if st.button("🧷 Generate Summary", disabled=not abstract):
     with st.spinner("Generating summary..."):
         try:
             result = summarize_abstract(abstract)
@@ -726,7 +681,7 @@ if st.session_state.summary:
         st.write(st.session_state.summary)
 
 
-if st.button("📚 Field of the Invention"):
+if st.button("📚 Field of the Invention", disabled=not abstract):
     with st.spinner("Generating field of the invention..."):
         try:
             result = generate_field_of_invention(abstract)
@@ -743,7 +698,7 @@ if st.session_state.field_of_invention:
         st.write(st.session_state.field_of_invention)
 
 
-if st.button("🧠 Background"):
+if st.button("🧠 Background", disabled=not abstract):
     with st.spinner("Generating background..."):
         try:
             result = generate_background_locally(abstract)
@@ -760,7 +715,7 @@ if st.session_state.background:
         st.write(st.session_state.background)
 
 
-if st.button("🎯 Objects of the Invention"):
+if st.button("🎯 Objects of the Invention", disabled=not abstract):
     with st.spinner("Generating objects of the invention..."):
         try:
             result = generate_objects_of_invention(abstract)
@@ -770,7 +725,6 @@ if st.button("🎯 Objects of the Invention"):
                 text = result
             
             # Clean markdown headers and formatting
-            import re
             text = re.sub(r'^#+\s+', '', text, flags=re.MULTILINE)  # Remove markdown headers
             text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)  # Remove bold
             text = re.sub(r'__([^_]+)__', r'\1', text)  # Remove underline
@@ -786,51 +740,22 @@ if st.session_state.objects_of_invention:
 
 
 if st.button("📝 Detailed Description"):
-    # Check if claims exist first
-    if not st.session_state.get("claims"):
-        st.warning("⚠️ Please generate Claims first!")
+    if not st.session_state.claims:
+        st.warning("Please generate claims first.")
     else:
-        with st.spinner("Generating detailed description (this may take 30-60 seconds)..."):
+        with st.spinner("Generating detailed description..."):
             try:
-                # Get claims and drawing summary
-                claims_text = st.session_state.get("claims", "Claims not generated yet.")
-                drawings_text = drawing_summary if drawing_summary and drawing_summary.strip() else "No drawings provided."
-                
-                # Debug info
-                st.write(f"**Debug Info:**")
-                st.write(f"- Abstract length: {len(abstract)} chars")
-                st.write(f"- Claims length: {len(claims_text)} chars")
-                st.write(f"- Drawings length: {len(drawings_text)} chars")
-                
-                # Generate
-                result = generate_detailed_description(
-                    abstract,
-                    claims_text,
-                    drawings_text
-                )
-                
-                # Handle result
-                if isinstance(result, dict):
-                    text = result.get("text", result.get("description", ""))
+                result = draft_detailed_description(abstract, drawing_summary)
+                text = result.get("text", "") if isinstance(result, dict) else result
+                if not text or not text.strip():
+                    raise ValueError("The generator returned no text.")
+                st.session_state.detailed_description = text
+                if isinstance(result, dict) and result.get("valid") is False:
+                    st.warning("Generator checks flagged the detailed description for review.")
                 else:
-                    text = result
-                
-                # Debug output
-                st.write(f"**Generated length:** {len(text)} characters")
-                
-                # Store
-                if text and len(text) > 50:
-                    st.session_state.detailed_description = text
-                    st.success("✅ Done! Scroll down to see the detailed description.")
-                else:
-                    st.session_state.detailed_description = "⚠️ Generated description is too short or empty."
-                    st.error("⚠️ Generated description is too short. Check model output.")
-                    
+                    st.success("Detailed description generated.")
             except Exception as e:
-                error_msg = f"❌ Exception: {str(e)}"
-                st.session_state.detailed_description = error_msg
-                st.error(f"❌ Detailed description generation failed: {e}")
-                st.exception(e)  # Show full traceback
+                st.error(f"Detailed description generation failed: {e}")
 
 if st.session_state.get("detailed_description") and len(st.session_state.get("detailed_description", "")) > 50:
     with st.expander("📘 Detailed Description", expanded=True):
@@ -842,22 +767,12 @@ if st.button("📊 Brief Description of Drawings"):
     else:
         with st.spinner("Generating brief description of drawings..."):
             try:
-                # CRITICAL: Use get_figure_descriptions if diagrams were already generated
-                # This ensures descriptions match actual diagram types (block diagram, flowchart, sequence)
-                if st.session_state.get("diagrams"):
-                    # Use descriptions that match actual generated diagrams
-                    brief_desc = get_figure_descriptions(st.session_state.diagrams)
-                    st.session_state.brief_description = brief_desc
-                    st.info("ℹ️ Brief Description synced with generated diagrams (block diagram, flowchart, sequence diagram)")
-                else:
-                    # Fallback to LLM-based generation if no diagrams yet
-                    result = generate_brief_description(abstract, drawing_summary)
-                    if isinstance(result, dict):
-                        st.session_state.brief_description = result.get("text", result.get("description", ""))
-                    else:
-                        st.session_state.brief_description = result or "⚠️ No output generated."
-                    st.warning("⚠️ Generate Diagrams first for accurate Brief Description matching actual drawings.")
-                st.success("Done!")
+                result = draft_brief_description(abstract, drawing_summary)
+                text = result.get("text", "") if isinstance(result, dict) else result
+                if not text or not text.strip():
+                    raise ValueError("The generator returned no text.")
+                st.session_state.brief_description = text
+                st.success("Brief description of the drawings generated.")
             except Exception as e:
                 st.error(f"❌ Brief description generation failed: {e}")
 
@@ -874,7 +789,7 @@ if st.button("🏭 Industrial Applicability"):
             try:
                 result = generate_industrial_applicability(
                     abstract=abstract,
-                    field_of_invention=field_of_invention if 'field_of_invention' in locals() else ""
+                    field_of_invention=st.session_state.field_of_invention
                 )
 
                 if isinstance(result, dict):
@@ -940,17 +855,9 @@ if has_physical_views:
 else:
     st.info("🎨 Auto-generate patent diagrams: Block Diagram (Fig 1), Flowchart (Fig 2), Sequence Diagram (Fig 3)")
 
-# Store physical views detection in session state for PDF export
-st.session_state.has_physical_views = has_physical_views
-
 if has_physical_views:
     st.info("""
-    📝 **Your Brief Description of Drawings is ready** (see above section).
-    
-    Since you've described physical views (perspective, exploded, cross-section), 
-    please create actual drawings using CAD software and include them in your filing.
-    
-    The PDF export will include placeholders: `[Insert Figure X Drawing Here]`
+    The PDF can include placeholders when the Brief Description of the Drawings lists numbered figures.
     """)
     
     # Don't show diagram generation button for physical views
@@ -958,15 +865,10 @@ if has_physical_views:
         if abstract:
             with st.spinner("Generating reference diagrams..."):
                 try:
-                    # CRITICAL: Pass Claim 1 to ensure Claims ↔ Drawings consistency (Section 10(4)(c))
-                    claim_1_text = None
-                    if st.session_state.get("claims"):
-                        claims_text = st.session_state.claims
-                        # Extract Claim 1 from claims text
-                        if "1." in claims_text:
-                            claim_1_text = claims_text.split("2.")[0] if "2." in claims_text else claims_text
-                    
-                    diagrams = generate_all_diagrams(abstract, drawing_summary, claim_1_text)
+                    diagrams = generate_all_diagrams(
+                        abstract, drawing_summary, first_claim(st.session_state.claims),
+                        physical_output_dir=new_drawing_directory(),
+                    )
                     st.session_state.diagrams = diagrams
                     st.warning("⚠️ These are SCHEMATIC diagrams, not the physical views you described. Use for reference only.")
                     # Show any additional warnings from parsing
@@ -981,15 +883,10 @@ else:
         else:
             with st.spinner("Generating IPO-compliant diagrams using AI..."):
                 try:
-                    # CRITICAL: Pass Claim 1 to ensure Claims ↔ Drawings consistency (Section 10(4)(c))
-                    claim_1_text = None
-                    if st.session_state.get("claims"):
-                        claims_text = st.session_state.claims
-                        # Extract Claim 1 from claims text
-                        if "1." in claims_text:
-                            claim_1_text = claims_text.split("2.")[0] if "2." in claims_text else claims_text
-                    
-                    diagrams = generate_all_diagrams(abstract, drawing_summary, claim_1_text)
+                    diagrams = generate_all_diagrams(
+                        abstract, drawing_summary, first_claim(st.session_state.claims),
+                        physical_output_dir=new_drawing_directory(),
+                    )
                     st.session_state.diagrams = diagrams
                     
                     # SYNC: Copy physical drawings to display section if generated
@@ -1003,7 +900,7 @@ else:
                         }
                         st.success(f"✅ Diagrams + Physical drawings generated! (Type: {diagrams.get('invention_type', 'unknown')})")
                     elif diagrams.get("claim_1_synced"):
-                        st.success("✅ Diagrams generated from Claim 1 - Section 10(4)(c) compliant!")
+                        st.success("Diagrams generated with Claim 1 as a reference.")
                     else:
                         st.success("✅ Diagrams generated. Generate Claims first for best consistency.")
                     
@@ -1030,23 +927,18 @@ if st.button("🏗️ Generate AI Physical Drawings"):
     else:
         with st.spinner("Generating AI-powered physical drawings..."):
             try:
-                # Get claim 1 for component extraction
-                claim_1_text = None
-                if st.session_state.get("claims"):
-                    claims_text = st.session_state.claims
-                    if "1." in claims_text:
-                        claim_1_text = claims_text.split("2.")[0] if "2." in claims_text else claims_text
-                
-                # Generate drawings
-                result = generate_patent_drawings(abstract, claim_1_text)
-                st.session_state.physical_drawings = result
-                
-                st.success("✅ Physical drawing placeholders generated!")
-                
-                # Show warnings
-                for warn in result.get("warnings", []):
-                    st.warning(f"⚠️ {warn}")
-                
+                result = generate_patent_drawings(
+                    abstract, first_claim(st.session_state.claims),
+                    output_dir=new_drawing_directory(),
+                )
+                if result.get("success"):
+                    st.session_state.physical_drawings = result
+                    st.success("Conceptual physical drawings generated.")
+                    for warning in result.get("warnings", []):
+                        st.warning(warning)
+                else:
+                    st.error(result.get("error") or "Physical drawing generation failed.")
+
             except Exception as e:
                 st.error(f"❌ Physical drawing generation failed: {e}")
 
@@ -1187,8 +1079,7 @@ if st.session_state.get("diagrams"):
             )
 
 # ------------------ PATENT IMAGE GENERATION ----------------------
-st.markdown("## 🖼️ Patent Drawing Images (AI Generated)")
-st.info("🎨 Generate actual patent drawing images using the same Qwen/OpenRouter API as other sections.")
+st.markdown("## 🖼️ Drawing Prompts and PNG Figures")
 
 col_img1, col_img2 = st.columns(2)
 
@@ -1200,49 +1091,35 @@ with col_img1:
             with st.spinner("Analyzing invention components..."):
                 try:
                     components = extract_components_for_images(abstract)
-                    st.session_state.image_components = components
-                    
-                    img_generator = PatentImageGenerator()
-                    prompts = img_generator.get_image_prompts_for_api(abstract, components)
-                    st.session_state.image_prompts = prompts
-                    
-                    st.success("✅ Image prompts ready! Copy them to use with image generators.")
+                    st.session_state.image_prompts = PatentImageGenerator().get_image_prompts_for_api(abstract, components)
                 except Exception as e:
-                    st.error(f"❌ Error: {e}")
+                    st.error(f"Image prompt generation failed: {e}")
 
 with col_img2:
-    st.success("✅ **Perfect Diagrams** - Clean black/white with reference numerals")
-    if st.button("📐 Generate Perfect Diagrams (Programmatic)"):
+    if st.button("📐 Generate PNG Diagrams"):
         if not abstract:
             st.warning("Please enter the invention abstract first.")
         else:
-            with st.spinner("Generating perfect patent diagrams..."):
+            with st.spinner("Generating black-and-white schematic figures..."):
                 try:
                     from programmatic_diagram_generator import generate_patent_diagrams
-                    
-                    diagram_paths = generate_patent_diagrams(abstract)
-                    st.session_state.programmatic_diagrams = diagram_paths
-                    
-                    st.success("✅ Perfect diagrams generated!")
-                    
-                    # Display generated diagrams
-                    for fig_name, fig_path in diagram_paths.items():
-                        with st.expander(f"📊 {fig_name.replace('_', ' ').title()}", expanded=True):
-                            st.image(fig_path, caption=fig_name.replace('_', ' ').title())
-                            with open(fig_path, "rb") as f:
-                                st.download_button(
-                                    f"📥 Download {fig_name}.png",
-                                    f.read(),
-                                    file_name=f"{fig_name}.png",
-                                    mime="image/png"
-                                )
-                except Exception as e:
-                    st.error(f"❌ Error: {e}")
 
-# Display programmatic diagrams if available
+                    diagram_paths = generate_patent_diagrams(abstract, output_dir=new_drawing_directory())
+                    if not diagram_paths:
+                        raise ValueError("The generator returned no images.")
+                    st.session_state.programmatic_diagrams = diagram_paths
+                    st.success("PNG diagrams generated.")
+                except Exception as e:
+                    st.error(f"PNG diagram generation failed: {e}")
+
+if st.session_state.image_prompts:
+    with st.expander("Image prompts", expanded=True):
+        for figure in st.session_state.image_prompts:
+            st.markdown(figure["title"])
+            st.code(figure["prompt"], language=None)
+
 if st.session_state.get("programmatic_diagrams"):
     st.markdown("### 📊 Generated Patent Diagrams")
-    st.info("✅ These diagrams are IPO-compliant with proper reference numerals")
     
     for fig_name, fig_path in st.session_state.programmatic_diagrams.items():
         with st.expander(f"📐 {fig_name.replace('_', ' ').title()}", expanded=True):
@@ -1275,76 +1152,66 @@ if st.session_state.get("ipc_result"):
     with st.expander("🔍 IPC Classification"):
         st.code(st.session_state.ipc_result)
 
+if abstract:
+    st.markdown("---")
+    with st.expander("✏️ Edit Draft Sections"):
+        selected_section = st.selectbox(
+            "Section to edit", list(SPECIFICATION_SECTIONS),
+            format_func=SPECIFICATION_SECTIONS.__getitem__,
+            key="section_editor_selection",
+        )
+        editor_baseline = (selected_section, st.session_state[selected_section])
+        if st.session_state.get("editor_baseline") != editor_baseline:
+            st.session_state.section_editor_text = editor_baseline[1]
+            st.session_state.editor_baseline = editor_baseline
+
+        st.caption("Save each section before switching to another.")
+        with st.form("section_editor"):
+            st.text_area("Section text", key="section_editor_text", height=280)
+            st.form_submit_button("Save Section", on_click=save_draft_section, args=(selected_section,))
+
 st.markdown("---")
 st.markdown("## 🔍 Patent Quality Verification")
-st.info("🤖 6 AI Agents will analyze your patent for quality and compliance")
+st.caption("Five AI agents review the title, abstract, claims, background, and summary.")
 
+sections_to_verify = {
+    "title": st.session_state.title,
+    "abstract": abstract,
+    "claims": st.session_state.claims,
+    "background": st.session_state.background,
+    "summary": st.session_state.summary,
+}
 if st.button("✅ Run 5-Agent Verification"):
-    # Check if required sections exist
-    required = ['title', 'claims', 'abstract_input', 'background', 'summary']
-    missing = [s for s in required if not st.session_state.get(s)]
-    
+    missing = [key for key, value in sections_to_verify.items() if not value]
     if missing:
-        st.warning(f"⚠️ Please generate these sections first: {', '.join(missing)}")
+        st.warning(f"Generate or enter these sections first: {', '.join(missing)}")
     else:
-        with st.spinner("🤖 5 AI Agents verifying your patent... This may take 1-2 minutes"):
+        with st.spinner("Running CrewAI verification via OpenRouter..."):
             try:
                 from patent_verifier import verify_patent_5_sections
-                
-                # Prepare 5 critical sections for verification
-                sections_to_verify = {
-                    'title': st.session_state.get('title', ''),
-                    'abstract': st.session_state.get('abstract_input', ''),
-                    'claims': st.session_state.get('claims', ''),
-                    'background': st.session_state.get('background', ''),
-                    'summary': st.session_state.get('summary', '')
-                }
-                
-                # Run verification (this is where the real work happens)
+
                 report = verify_patent_5_sections(sections_to_verify)
-                
-                # Display results
-                st.success("✅ Verification Complete!")
-                with st.expander("📊 Verification Report", expanded=True):
-                    st.text(report)  # Display formatted report
-                
-                # Store report in session state
-                st.session_state.verification_report = report
-                
-            except ImportError:
-                st.error("❌ Patent verifier module not found")
-                st.info("💡 Make sure patent_verifier.py is in the same directory")
+                st.session_state.verification_report = (sections_to_verify, report)
             except Exception as e:
-                st.error(f"❌ Verification failed: {str(e)}")
-                st.info("💡 Check that Ollama is running: ollama serve")
-                st.info("💡 Ensure Llama 3.1 8B is installed: ollama pull llama3.1:8b")
+                st.error(f"Verification failed: {e}")
+                st.info("Check OPENROUTER_API_KEY and access to the verification model.")
 
-# Show previous report if exists
-if st.session_state.get('verification_report'):
-    with st.expander("📋 View Previous Verification Report"):
-        st.text(st.session_state.verification_report)
+verified_sections, report = st.session_state.get("verification_report", ({}, ""))
+if verified_sections == sections_to_verify:
+    with st.expander("📊 Verification Report", expanded=True):
+        st.text(report)
 
-st.markdown("---")
-# ----------------------- EXPORT -------------------------
-# ----------------------- EXPORT -------------------------
 st.markdown("---")
 st.markdown("## 📄 Export Patent Document")
 
 # ===================== SECTION COMPLETENESS CHECKLIST =====================
 st.markdown("### ✅ Section Completeness Checklist")
-st.info("All sections must be generated before export for IPO-compliant filing.")
+st.caption("Review these checks before using the draft. You can download a draft at any stage.")
 
 # Gather all sections for validation
 validation_sections = {
-    "title": st.session_state.get("title", ""),
-    "abstract": st.session_state.get("abstract_input", ""),
-    "claims": st.session_state.get("claims", ""),
-    "summary": st.session_state.get("summary", ""),
-    "field_of_invention": st.session_state.get("field_of_invention", ""),
-    "background": st.session_state.get("background", ""),
-    "objects_of_invention": st.session_state.get("objects_of_invention", ""),
-    "detailed_description": st.session_state.get("detailed_description", ""),
-    "brief_description": st.session_state.get("brief_description", ""),
+    **{key: st.session_state[key] for key in SPECIFICATION_SECTIONS},
+    "abstract": abstract,
 }
 
 # Get checklist
@@ -1367,198 +1234,120 @@ with st.expander("📋 View Section Status", expanded=False):
 can_export, issues = PatentValidator.can_export(validation_sections)
 
 if not can_export:
-    st.warning(f"⚠️ **{len(issues)} issues** must be resolved before export:")
-    for issue in issues[:5]:  # Show first 5 issues
+    st.warning(f"The draft has {len(issues)} checklist issues.")
+    for issue in issues:
         st.markdown(f"- {issue}")
 else:
-    st.success("✅ **All sections complete!** Ready for IPO-compliant export.")
+    st.success("The draft passed the basic section checklist.")
 # ===================== END CHECKLIST =====================
 
-export_abstract = st.session_state.get("abstract_input", "")
+diagram_paths = []
+if not has_physical_views:
+    diagram_paths = [
+        path for path in st.session_state.get("programmatic_diagrams", {}).values()
+        if os.path.isfile(path)
+    ]
 
-# ✅ CORRECT ORDER: Indian Patent Office Standard Structure
+if any(validation_sections.get(key) for key in ("claims", "detailed_description", "brief_description")):
+    review_issues = PatentValidator.review_consistency(validation_sections, len(diagram_paths))
+    with st.expander("Draft Consistency Review", expanded=bool(review_issues)):
+        st.caption("Local text checks for claim numbering, dependencies, reference numerals, and figure labels.")
+        if review_issues:
+            for issue in review_issues:
+                st.warning(issue)
+        else:
+            st.write("No issues found by these checks in the current draft.")
+
 pdf_sections = {
-    "Abstract": export_abstract or "[Not Provided]",  # 1. Abstract FIRST
-    "Title": st.session_state.get("title", "[Not Generated]"),  # 2. Title
-    "Field of the Invention": st.session_state.get("field_of_invention", "[Not Generated]"),  # 3. Field
-    "Background of the Invention": st.session_state.get("background", "[Not Generated]"),  # 4. Background
-    "Objects of the Invention": st.session_state.get("objects_of_invention", "[Not Generated]"),  # 5. Objects
-    "Summary of the Invention": st.session_state.get("summary", "[Not Generated]"),  # 6. Summary ✅ ADDED
-    "Brief Description of the Drawings": st.session_state.get("brief_description", "[Not Generated]"),  # 7. Brief Desc
-    "Detailed Description of the Invention": st.session_state.get("detailed_description", "[Not Generated]"),  # 8. Detailed
-    "Industrial Applicability": st.session_state.get("industrial_applicability"),
-    "Claims": st.session_state.get("claims", "[Not Generated]"),  # 9. Claims LAST
+    "Title": st.session_state.title or "[Not Generated]",
+    "Abstract": abstract or "[Not Provided]",
+    **{label: st.session_state[key] for key, label in SPECIFICATION_SECTIONS.items() if key != "title"},
 }
 
-st.session_state.generated_sections = pdf_sections
+with st.expander("📋 Preview Export Sections"):
+    for section_name, content in pdf_sections.items():
+        if content and content not in ("[Not Generated]", "[Not Provided]"):
+            st.write(f"✅ **{section_name}** · {PatentValidator.count_words(content)} words")
+        else:
+            st.write(f"❌ **{section_name}** · Missing")
 
-# Show preview with section order
-with st.expander("📋 Preview Export Sections (Indian Patent Office Order)"):
-    section_list = [
-        ("1️⃣", "Abstract"),
-        ("2️⃣", "Title"),
-        ("3️⃣", "Field of the Invention"),
-        ("4️⃣", "Background of the Invention"),
-        ("5️⃣", "Objects of the Invention"),
-        ("6️⃣", "Summary of the Invention"),
-        ("7️⃣", "Brief Description of the Drawings"),
-        ("8️⃣", "Detailed Description of the Invention"),
-        ("9️⃣", "Industrial Applicability"),
-        ("🔟", "Claims")
+if abstract:
+    export_options = {
+        "applicant_name": applicant_name,
+        "inventor_name": inventor_name,
+        "diagram_paths": diagram_paths,
+    }
+
+    export_inputs = (pdf_sections, export_options)
+    previous_inputs, export_files = st.session_state.get("export_files", (None, {}))
+    if previous_inputs != export_inputs:
+        export_files = {}
+        st.session_state.export_files = (export_inputs, export_files)
+
+    formats = [
+        ("PDF", create_patent_pdf, "patent_document_ipo.pdf", "application/pdf"),
+        ("DOCX", create_patent_docx, "patent_application_ipo.docx",
+         "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     ]
-    
-    for emoji, section_name in section_list:
-        content = pdf_sections.get(section_name, "[Not Generated]")
-        status = "✅" if content and content != "[Not Generated]" and content != "[Not Provided]" else "❌"
-        word_count = len(content.split()) if content and content not in ["[Not Generated]", "[Not Provided]"] else 0
-        st.write(f"{emoji} {status} **{section_name}**: {word_count} words")
-
-col1, col2 = st.columns(2)
-
-with col1:
-    st.markdown("### 🧾 Generate PDF (with Diagrams)")
-    if export_abstract.strip():
-        if st.button("📄 Generate PDF"):
-            with st.spinner("Creating IPO-compliant PDF with diagrams..."):
+    for column, (label, export, filename, mime) in zip(st.columns(2), formats):
+        with column:
+            if st.button(f"Generate {label}"):
                 try:
-                    from export_to_pdf import create_patent_pdf, get_diagram_paths
-                    
-                    # Get diagram paths
-                    diagram_paths = get_diagram_paths()
-                    
-                    # Create PDF with diagrams
-                    pdf_path = create_patent_pdf(pdf_sections, diagram_paths=diagram_paths)
-                    st.success(f"✅ PDF Generated with {len(diagram_paths)} diagrams!")
-                    with open(pdf_path, "rb") as f:
-                        st.download_button(
-                            label="📥 Download Patent PDF",
-                            data=f,
-                            file_name="patent_document_ipo.pdf",
-                            mime="application/pdf"
-                        )
+                    with st.spinner(f"Preparing {label} draft..."), BytesIO() as output:
+                        export(pdf_sections, output, **export_options)
+                        export_files[label] = output.getvalue()
                 except Exception as e:
-                    st.error(f"❌ PDF generation failed: {e}")
-                    import traceback
-                    st.code(traceback.format_exc())
-    else:
-        st.warning("⚠️ Please enter an abstract before generating the PDF.")
-
-with col2:
-    st.markdown("### 📝 Export as DOCX (with Diagrams)")
-    if export_abstract.strip():
-        if st.button("📝 Generate Indian Patent Office DOCX"):
-            with st.spinner("Creating IPO-compliant DOCX with diagrams..."):
-                try:
-                    from export_to_pdf import create_patent_docx, get_diagram_paths
-                    from io import BytesIO
-                    
-                    # Get diagram paths
-                    diagram_paths = get_diagram_paths()
-                    
-                    # Get applicant info
-                    applicant_details = st.session_state.get("applicant_details", {})
-                    inventor_details = st.session_state.get("inventor_details", {})
-                    
-                    # Create DOCX with diagrams
-                    docx_path = "patent_application_ipo.docx"
-                    create_patent_docx(
-                        pdf_sections,
-                        docx_path,
-                        applicant_name=applicant_details.get("name", ""),
-                        inventor_name=inventor_details.get("name", ""),
-                        diagram_paths=diagram_paths
-                    )
-                    
-                    with open(docx_path, "rb") as f:
-                        st.download_button(
-                            label="📥 Download Indian Patent Office DOCX",
-                            data=f.read(),
-                            file_name="patent_application_ipo.docx",
-                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                        )
-                    
-                    st.success(f"✅ IPO DOCX generated with {len(diagram_paths)} diagrams!")
-                    st.info("📋 Includes: Title Page → Abstract → 7 Sections → Claims → Drawing Sheets")
-                    
-                except Exception as e:
-                    st.error(f"❌ DOCX generation failed: {e}")
-                    import traceback
-                    st.code(traceback.format_exc())
-    else:
-        st.warning("⚠️ Please enter an abstract before generating the DOCX.")
-
-# ===================== IPO FORMS GENERATION =====================
-st.markdown("---")
-st.markdown("### 📋 IPO Filing Forms (Form 1, 3, 5)")
-st.info("💡 These forms are required for complete IPO patent filing. Fill applicant details above first.")
-
-# Check if applicant details are available
-applicant_details = st.session_state.get("applicant_details", {})
-inventor_details = st.session_state.get("inventor_details", {})
-title = st.session_state.get("title", "")
-
-if applicant_details.get("name") and title:
-    if st.button("📋 Generate IPO Filing Forms (Form 1, 3, 5)"):
-        with st.spinner("Generating IPO forms..."):
-            try:
-                from ipo_forms_generator import generate_ipo_forms
-                
-                forms = generate_ipo_forms(
-                    title=title,
-                    applicant_name=applicant_details.get("name", ""),
-                    applicant_address=applicant_details.get("address", ""),
-                    applicant_nationality=applicant_details.get("nationality", "INDIAN"),
-                    inventor_name=inventor_details.get("name", ""),
-                    inventor_address=inventor_details.get("address", ""),
-                    inventor_nationality=inventor_details.get("nationality", "INDIAN"),
-                    applicant_category=applicant_details.get("category", "NATURAL PERSON")
+                    st.error(f"{label} generation failed: {e}")
+            if label in export_files:
+                st.download_button(
+                    f"Download Patent {label}", export_files[label], file_name=filename, mime=mime
                 )
-                
-                st.success("✅ IPO Forms Generated!")
-                
-                # Form 1
-                with st.expander("📄 Form 1 - Application for Grant of Patent", expanded=True):
-                    st.text_area("Form 1 Content", forms["form_1"], height=400, key="form1_display")
-                    st.download_button(
-                        "📥 Download Form 1",
-                        forms["form_1"],
-                        file_name="IPO_Form_1_Application.txt",
-                        mime="text/plain"
-                    )
-                
-                # Form 3
-                with st.expander("📄 Form 3 - Statement and Undertaking"):
-                    st.text_area("Form 3 Content", forms["form_3"], height=300, key="form3_display")
-                    st.download_button(
-                        "📥 Download Form 3",
-                        forms["form_3"],
-                        file_name="IPO_Form_3_Statement.txt",
-                        mime="text/plain"
-                    )
-                
-                # Form 5
-                with st.expander("📄 Form 5 - Declaration of Inventorship"):
-                    st.text_area("Form 5 Content", forms["form_5"], height=300, key="form5_display")
-                    st.download_button(
-                        "📥 Download Form 5",
-                        forms["form_5"],
-                        file_name="IPO_Form_5_Declaration.txt",
-                        mime="text/plain"
-                    )
-                    
-            except Exception as e:
-                st.error(f"❌ Form generation failed: {e}")
 else:
-    missing = []
-    if not applicant_details.get("name"):
-        missing.append("Applicant Name")
-    if not title:
-        missing.append("Title (generate patent sections first)")
-    st.warning(f"⚠️ Missing required info: {', '.join(missing)}")
+    st.info("Enter an abstract to enable document export.")
+
+# ------------------- IPO FORM TEMPLATES -------------------
+st.markdown("---")
+st.markdown("### 📋 IPO Form Templates")
+st.caption("Generate plain-text draft templates for Forms 1, 3, and 5.")
+
+form_inputs = {
+    "title": st.session_state.title,
+    "applicant_name": applicant_name.strip(),
+    "applicant_address": applicant_address.strip(),
+    "applicant_nationality": applicant_nationality,
+    "inventor_name": inventor_name.strip(),
+    "inventor_address": inventor_address.strip(),
+    "inventor_nationality": inventor_nationality,
+    "applicant_category": applicant_category,
+}
+required_form_fields = ("title", "applicant_name", "applicant_address", "inventor_name", "inventor_address")
+if all(form_inputs[field] for field in required_form_fields):
+    if st.button("Generate IPO Form Templates"):
+        try:
+            from ipo_forms_generator import generate_ipo_forms
+
+            st.session_state.filing_forms = (form_inputs, generate_ipo_forms(**form_inputs))
+        except Exception as e:
+            st.error(f"Form generation failed: {e}")
+
+    previous_inputs, forms = st.session_state.get("filing_forms", (None, {}))
+    if previous_inputs == form_inputs:
+        form_labels = [
+            ("form_1", "Form 1", "Application for Grant of Patent", "IPO_Form_1_Application.txt"),
+            ("form_3", "Form 3", "Statement and Undertaking", "IPO_Form_3_Statement.txt"),
+            ("form_5", "Form 5", "Declaration of Inventorship", "IPO_Form_5_Declaration.txt"),
+        ]
+        for key, label, description, filename in form_labels:
+            with st.expander(f"{label} – {description}", expanded=key == "form_1"):
+                st.code(forms[key], language=None)
+                st.download_button(f"Download {label}", forms[key], file_name=filename, mime="text/plain")
+else:
+    st.info("Enter the applicant and inventor names and addresses, and generate a title to enable form templates.")
 
 st.markdown("---")
 
 if st.button("🔄 Reset All"):
+    clear_drawing_workspace()
     for key in list(st.session_state.keys()):
         del st.session_state[key]
     st.rerun()

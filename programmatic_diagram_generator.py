@@ -262,17 +262,18 @@ Wireless Transmitter
         return filepath
 
 
-def generate_patent_diagrams(abstract: str) -> Dict[str, str]:
+def generate_patent_diagrams(abstract: str, output_dir: str = "generated_diagrams") -> Dict[str, str]:
     """
     Main function to generate all patent diagrams.
     
     Args:
         abstract: Patent abstract text
+        output_dir: Directory for the generated figure images
         
     Returns:
         Dictionary mapping diagram names to file paths
     """
-    generator = ProgrammaticDiagramGenerator()
+    generator = ProgrammaticDiagramGenerator(output_dir)
     
     # Extract components
     components = generator.extract_components(abstract)

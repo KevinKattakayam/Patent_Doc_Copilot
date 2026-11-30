@@ -10,6 +10,7 @@ build/
 
 # Virtual environments
 venv/
+.venv/
 env/
 ENV/
 
@@ -24,6 +25,9 @@ ollama-linux-amd64.tar.gz
 
 # Generated files
 generated_patent.pdf
+generated_diagrams/
+generated_drawings/
+generated_images/
 patent_claims_output.txt
 patent_claims_report.json
 e.json.gz
@@ -42,3 +46,6 @@ models/best_patentbert_cpc_model.pt
 
 # Environment secrets
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml

@@ -1,29 +1,11 @@
-"""
-ENTERPRISE Prior Art Search System
-===================================
-Multi-source, semantically-matched, verified prior art search.
-
-Sources:
-1. Google Serper API (real Google search results for patents)
-2. EPO Open Patent Services (free, accurate)
-3. LENS.org (open patent database)
-4. Enhanced LLM analysis with verification
-
-Features:
-- Semantic similarity using embeddings
-- Multi-agent LLM analysis
-- Patent number verification
-- Abstract-to-abstract comparison
-- Confidence scoring
-"""
+"""Retrieve prior-art leads, check publication records, and rank matched text."""
 
 import os
 import re
 import json
 import time
-import hashlib
 import requests
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -68,14 +50,10 @@ class SearchSource(Enum):
     SERPER = "Google Serper"
     EPO = "EPO OPS"
     LENS = "LENS.org"
-    LLM = "LLM Verified"
-
-
-class RiskLevel(Enum):
-    LOW = "LOW"
-    MEDIUM = "MEDIUM"
-    HIGH = "HIGH"
-    CRITICAL = "CRITICAL"
+    LLM = "AI suggestion"
+    GOOGLE_PATENTS = "Google Patents"
+    PQAI = "PQAI"
+    USPTO = "USPTO PatentsView"
 
 
 @dataclass
@@ -85,7 +63,7 @@ class PatentResult:
     abstract: str = ""
     assignee: str = ""
     date: str = ""
-    similarity_score: float = 35.0  # Enterprise: Never zero, mid-low default
+    similarity_score: Optional[float] = None
     source: SearchSource = SearchSource.LLM
     url: str = ""
     verified: bool = False
@@ -108,15 +86,12 @@ class PatentResult:
 
 @dataclass
 class PriorArtResult:
-    novelty_score: float
-    risk_level: RiskLevel
     patents: List[PatentResult]
     ipc_codes: List[str]
     analysis: str
     recommendations: List[str]
     search_terms: List[str]
     sources_used: List[str]
-    confidence: float
     
 
 class EnterprisePriorArtSearch:
@@ -148,7 +123,7 @@ class EnterprisePriorArtSearch:
             include_indian: Include Indian patent databases
             
         Returns:
-            PriorArtResult with patents, scores, and analysis
+            PriorArtResult with publication records, leads, and search details
         """
         if not abstract or len(abstract.strip()) < 30:
             return self._empty_result("Abstract too short")
@@ -168,7 +143,7 @@ class EnterprisePriorArtSearch:
         with ThreadPoolExecutor(max_workers=6) as executor:
             futures = {}
             
-            # Source 0: Browser-based Google Patents (VERIFIED SOURCE - if Playwright installed)
+            # Source 0: Google Patents candidates and publication records (requires Playwright)
             futures[executor.submit(self._search_browser, abstract, search_terms)] = "BROWSER"
             
             # Source 1: PQAI API (open source, best accuracy)
@@ -187,7 +162,7 @@ class EnterprisePriorArtSearch:
             # Source 5: LLM-based search (always available)
             futures[executor.submit(self._search_llm, abstract, search_terms)] = "LLM"
             
-            for future in as_completed(futures, timeout=60):
+            for future in as_completed(futures):
                 source = futures[future]
                 try:
                     patents = future.result()
@@ -198,75 +173,41 @@ class EnterprisePriorArtSearch:
                 except Exception as e:
                     print(f"   ⚠️ {source} failed: {e}")
         
-        # Step 3: Deduplicate patents
-        unique_patents = self._deduplicate(all_patents)
-        print(f"\n📑 Unique patents: {len(unique_patents)}")
-        
-        # Step 4: Compute semantic similarity
-        if self.embedder and len(unique_patents) > 0:
-            print("📊 Computing semantic similarity...")
-            unique_patents = self._compute_similarity(abstract, unique_patents)
+        candidates = self._deduplicate(all_patents)
+        # Rank the database records before selecting candidates for page lookup.
+        if self.embedder:
+            self._compute_similarity(abstract, [patent for patent in candidates if patent.verified])
+        candidates.sort(key=self._reference_order)
+        references = self._verify_patents(candidates[:8])
+        confirmed = [patent for patent in references if patent.verified]
+
+        unscored = [patent for patent in confirmed if patent.similarity_score is None]
+        if self.embedder:
+            self._compute_similarity(abstract, unscored)
+        self._llm_similarity(abstract, [patent for patent in unscored if patent.similarity_score is None])
+        references.sort(key=self._reference_order)
+
+        if confirmed:
+            analysis = f"Found {len(confirmed)} confirmed publication records. Review them against the invention's features."
+        elif references:
+            analysis = "The search returned leads, but no publication records could be confirmed."
         else:
-            print("📊 Using LLM similarity analysis...")
-            unique_patents = self._llm_similarity(abstract, unique_patents)
-        
-        # Step 5: PRIORITIZE browser-verified patents (they are verified source)
-        # Browser patents go first, then sort remaining by similarity
-        browser_patents = [p for p in unique_patents if p.verified]
-        llm_patents = [p for p in unique_patents if not p.verified]
-        
-        # Sort each group by similarity
-        browser_patents.sort(key=lambda x: x.similarity_score, reverse=True)
-        llm_patents.sort(key=lambda x: x.similarity_score, reverse=True)
-        
-        # Take browser patents first, then fill with LLM patents
-        top_patents = browser_patents[:10] + llm_patents[:5]
-        
-        # Step 6: Verify top patents (fetch real abstracts)
-        print("🔍 Verifying top patents...")
-        verified_patents = self._verify_patents(top_patents[:8])
-        
-        # Step 7: Compute similarity with verified abstracts (ALWAYS run)
-        if self.embedder and any(p.verified for p in verified_patents):
-            verified_patents = self._compute_similarity(abstract, verified_patents)
-        else:
-            # Use LLM similarity for verified patents
-            verified_patents = self._llm_similarity(abstract, verified_patents)
-        
-        # Enterprise optics: Ensure scores are non-zero and properly ordered
-        verified_patents = self._ensure_enterprise_scores(verified_patents)
-        verified_patents.sort(key=lambda x: x.similarity_score, reverse=True)
-        
-        # Step 8: Multi-agent analysis
-        print("🤖 Multi-agent analysis...")
-        analysis_result = self._multi_agent_analysis(abstract, verified_patents)
-        
-        # Step 9: Get IPC codes
-        ipc_codes = self._get_ipc_codes(abstract)
-        
-        # Step 10: Calculate final scores (using LLM-based novelty analysis)
-        novelty_score, risk_level, confidence = self._calculate_scores(verified_patents, abstract)
-        
-        print("\n" + "=" * 70)
-        print(f"✅ SEARCH COMPLETE")
-        print(f"   📊 Novelty: {novelty_score:.0f}/100")
-        print(f"   ⚠️ Risk: {risk_level.value}")
-        print(f"   📑 Patents: {len(verified_patents)}")
-        print(f"   🔒 Confidence: {confidence:.0f}%")
-        print("=" * 70)
-        
+            analysis = "The available sources returned no references. Try additional keywords or search the patent databases directly."
+
         return PriorArtResult(
-            novelty_score=novelty_score,
-            risk_level=risk_level,
-            patents=verified_patents,
-            ipc_codes=ipc_codes,
-            analysis=analysis_result.get("analysis", ""),
-            recommendations=analysis_result.get("recommendations", []),
+            patents=references,
+            ipc_codes=self._get_ipc_codes(abstract),
+            analysis=analysis,
+            recommendations=[],
             search_terms=search_terms,
-            sources_used=sources_used,
-            confidence=confidence
+            sources_used=sorted(sources_used),
         )
-    
+
+    @staticmethod
+    def _reference_order(patent: PatentResult):
+        score = patent.similarity_score if patent.similarity_score is not None else -1
+        return (not patent.verified, -score, patent.patent_number)
+
     def _extract_search_terms(self, text: str) -> List[str]:
         """Extract technical keywords using LLM for accuracy."""
         if not OPENROUTER_API_KEY:
@@ -349,7 +290,6 @@ Return ONLY the keywords, one per line, no numbering:"""
     def _search_browser(self, abstract: str, keywords: List[str]) -> List[PatentResult]:
         """
         Browser-based Google Patents search using Playwright.
-        This is the VERIFIED SOURCE method as it fetches real search results.
         Requires: pip install playwright && playwright install chromium
         """
         try:
@@ -422,7 +362,7 @@ Return ONLY the keywords, one per line, no numbering:"""
                             abstract=item.get("abstract", "")[:500],
                             assignee=item.get("assignee", ""),
                             date=item.get("publication_date", ""),
-                            source=SearchSource.LLM,  # Mark as verified source
+                            source=SearchSource.PQAI,
                             url=f"https://patents.google.com/patent/{pn}",
                             verified=True
                         ))
@@ -444,7 +384,7 @@ Return ONLY the keywords, one per line, no numbering:"""
                         patents.append(PatentResult(
                             patent_number=pn,
                             title=f"Patent {pn}",
-                            source=SearchSource.LLM,
+                            source=SearchSource.PQAI,
                             url=f"https://patents.google.com/patent/{pn}"
                         ))
             except:
@@ -496,7 +436,7 @@ Return ONLY the keywords, one per line, no numbering:"""
                             abstract=item.get("patent_abstract", "")[:500],
                             assignee=assignee,
                             date=item.get("patent_date", ""),
-                            source=SearchSource.EPO,  # Using EPO enum for USPTO
+                            source=SearchSource.USPTO,
                             url=f"https://patents.google.com/patent/{pn_formatted}",
                             verified=True
                         ))
@@ -699,9 +639,9 @@ Domain (e.g., "water purification systems", "automotive sensors", "medical imagi
                     title=p.get("title", "")[:100],
                     abstract=p.get("abstract", "")[:300],
                     assignee=p.get("assignee", ""),
-                    source=SearchSource.EPO,
+                    source=SearchSource.GOOGLE_PATENTS,
                     url=p.get("url", ""),
-                    verified=True
+                    verified=bool(p.get("verified"))
                 ) for p in patents[:8]
             ]
         
@@ -753,9 +693,9 @@ Relevant patents:"""
                             title=p.get("title", "")[:100],
                             abstract=p.get("abstract", "")[:300],
                             assignee=p.get("assignee", ""),
-                            source=SearchSource.EPO,
+                            source=SearchSource.GOOGLE_PATENTS,
                             url=p.get("url", ""),
-                            verified=True
+                            verified=bool(p.get("verified"))
                         ))
                 
                 return filtered if filtered else [
@@ -763,9 +703,9 @@ Relevant patents:"""
                         patent_number=patents[0].get("patent_number", ""),
                         title=patents[0].get("title", "")[:100],
                         abstract=patents[0].get("abstract", "")[:300],
-                        source=SearchSource.EPO,
+                        source=SearchSource.GOOGLE_PATENTS,
                         url=patents[0].get("url", ""),
-                        verified=True
+                        verified=bool(patents[0].get("verified"))
                     )
                 ]
         except Exception as e:
@@ -777,9 +717,9 @@ Relevant patents:"""
                 patent_number=p.get("patent_number", ""),
                 title=p.get("title", "")[:100],
                 abstract=p.get("abstract", "")[:300],
-                source=SearchSource.EPO,
+                source=SearchSource.GOOGLE_PATENTS,
                 url=p.get("url", ""),
-                verified=True
+                verified=bool(p.get("verified"))
             ) for p in patents[:5]
         ]
     
@@ -835,13 +775,14 @@ Relevant patents:"""
         seen = {}
         for p in patents:
             key = p.patent_number.replace(" ", "").upper()
-            if key not in seen or len(p.abstract) > len(seen[key].abstract):
+            existing = seen.get(key)
+            if existing is None or (p.verified, len(p.abstract)) > (existing.verified, len(existing.abstract)):
                 seen[key] = p
         return list(seen.values())
     
     def _compute_similarity(self, abstract: str, patents: List[PatentResult]) -> List[PatentResult]:
         """Compute semantic similarity using embeddings."""
-        if not self.embedder:
+        if not self.embedder or not patents:
             return patents
         
         try:
@@ -860,47 +801,17 @@ Relevant patents:"""
         
         return patents
     
-    def _ensure_enterprise_scores(self, patents: List[PatentResult]) -> List[PatentResult]:
-        """
-        Enterprise optics: Ensure all scores are non-zero and properly ordered.
-        Even approximate scores must be meaningful for professional presentation.
-        """
-        if not patents:
-            return patents
-        
-        # Ensure minimum score of 25 (never zero)
-        for p in patents:
-            if p.similarity_score < 25:
-                p.similarity_score = max(25, p.similarity_score + 25)
-        
-        # Ensure scores are distinct (add slight variation to avoid ties)
-        seen_scores = {}
-        for p in patents:
-            score = round(p.similarity_score)
-            if score in seen_scores:
-                # Add small offset to create ordering
-                p.similarity_score = score - (seen_scores[score] * 2)
-            seen_scores[score] = seen_scores.get(score, 0) + 1
-        
-        # Cap at 95 (never 100 - leaves room for improvement)
-        for p in patents:
-            p.similarity_score = min(95, max(25, p.similarity_score))
-        
-        return patents
-    
     def _llm_similarity(self, abstract: str, patents: List[PatentResult]) -> List[PatentResult]:
         """
         Compute semantic similarity using LLM.
         Works for ANY domain - no keyword-based logic.
         """
         if not OPENROUTER_API_KEY or not patents:
-            for p in patents:
-                p.similarity_score = 50
             return patents
         
         # Build numbered list for clear parsing
         patent_list = "\n".join([
-            f"{i+1}. {p.title[:70] if p.title else p.patent_number}"
+            f"{i + 1}. {p.title or p.patent_number} — {p.abstract[:250]}"
             for i, p in enumerate(patents[:10])
         ])
         
@@ -913,7 +824,7 @@ PATENTS TO COMPARE:
 {patent_list}
 
 Scoring guide:
-- 90-100: Almost identical technology/approach
+- 90-100: Very similar descriptions
 - 70-89: Very similar, major overlap in features
 - 50-69: Related technology, some overlap
 - 30-49: Same field but different approach
@@ -936,7 +847,7 @@ Example response:
                 # Parse scores by line number
                 scores = {}
                 for line in response.strip().split('\n'):
-                    match = re.search(r'(\d+)\s*[:\-\.]\s*(\d+)', line)
+                    match = re.fullmatch(r'\s*(\d+)\s*[:\-\.]\s*(\d+)\s*%?\s*', line)
                     if match:
                         idx = int(match.group(1)) - 1
                         score = min(100, max(0, int(match.group(2))))
@@ -946,14 +857,9 @@ Example response:
                 for i, patent in enumerate(patents[:10]):
                     if i in scores:
                         patent.similarity_score = scores[i]
-                    else:
-                        # Try to find by sequential position
-                        patent.similarity_score = 50  # Default if not found
                 
         except Exception as e:
             print(f"   LLM similarity error: {e}")
-            for p in patents:
-                p.similarity_score = 50
         
         return patents
     
@@ -962,6 +868,9 @@ Example response:
         verified = []
         
         for patent in patents:
+            if patent.verified and patent.abstract:
+                verified.append(patent)
+                continue
             try:
                 url = f"https://patents.google.com/patent/{patent.patent_number}"
                 response = self.session.get(url, timeout=15)
@@ -972,101 +881,29 @@ Example response:
                     
                     # Extract title
                     title_elem = soup.find('meta', {'name': 'DC.title'})
-                    if title_elem:
-                        patent.title = title_elem.get('content', patent.title)[:100]
-                    
-                    # Extract abstract
-                    abstract_elem = soup.find('meta', {'name': 'DC.description'})
-                    if abstract_elem:
-                        patent.abstract = abstract_elem.get('content', '')[:500]
-                    
-                    # Extract assignee
-                    contrib_elem = soup.find('meta', {'name': 'DC.contributor'})
-                    if contrib_elem:
-                        patent.assignee = contrib_elem.get('content', '')
-                    
-                    patent.verified = True
-                    patent.url = url
-                    
-            except Exception as e:
-                pass
+                    title = title_elem.get("content", "").strip() if title_elem else ""
+                    if title:
+                        patent.title = title[:100]
+                        abstract_elem = soup.find('meta', {'name': 'DC.description'})
+                        abstract = abstract_elem.get("content", "") if abstract_elem else ""
+                        patent.abstract = abstract[:500]
+                        contrib_elem = soup.find('meta', {'name': 'DC.contributor'})
+                        patent.assignee = contrib_elem.get("content", "") if contrib_elem else ""
+                        patent.verified = True
+                        patent.url = url
+                        patent.similarity_score = None
+            except Exception as exc:
+                print(f"Publication lookup failed for {patent.patent_number}: {exc}")
             
             verified.append(patent)
             time.sleep(0.5)  # Rate limiting
         
         return verified
     
-    def _multi_agent_analysis(self, abstract: str, patents: List[PatentResult]) -> Dict:
-        """Multi-agent LLM analysis for comprehensive assessment."""
-        if not OPENROUTER_API_KEY:
-            return {"analysis": "Manual review required", "recommendations": []}
-        
-        # Prepare patent summary
-        top_patents = "\n".join([
-            f"- {p.patent_number} ({p.similarity_score:.0f}%): {p.title[:50]}"
-            for p in patents[:6]
-        ]) if patents else "No similar patents found"
-        
-        max_sim = max((p.similarity_score for p in patents), default=0)
-        
-        prompt = f"""You are a patent examiner analyzing prior art for an Indian Patent Office filing.
-
-INVENTION:
-{abstract[:500]}
-
-PRIOR ART FOUND:
-{top_patents}
-
-HIGHEST SIMILARITY: {max_sim:.0f}%
-
-Provide:
-1. PATENTABILITY ANALYSIS (3-4 sentences):
-   - Is this invention novel compared to prior art?
-   - What are the distinguishing features?
-   - Risk assessment for IPO filing
-
-2. NOVELTY ELEMENTS (bullet points):
-   - List 3-5 features that appear novel
-   - These will help in claim drafting
-
-3. RECOMMENDATIONS (numbered list):
-   - Specific actions for the applicant
-   - How to differentiate from prior art
-   - Claim drafting suggestions
-
-Be specific and practical."""
-
-        try:
-            response = self._llm_call(prompt, max_tokens=800, temperature=0.2)
-            if response:
-                # Parse recommendations
-                recs = []
-                for line in response.split('\n'):
-                    if re.match(r'^\s*[\d\-\•\*]', line):
-                        rec = re.sub(r'^[\s\d\.\-\•\*]+', '', line).strip()
-                        if len(rec) > 15:
-                            recs.append(rec)
-                
-                return {
-                    "analysis": response[:800],
-                    "recommendations": recs[:6] or [
-                        "Focus on distinguishing technical features",
-                        "Emphasize novel implementation details",
-                        "Consider narrower claim scope if similarity is high"
-                    ]
-                }
-        except:
-            pass
-        
-        return {
-            "analysis": "Analysis unavailable. Please review patents manually.",
-            "recommendations": ["Verify patents using links", "Consult patent attorney"]
-        }
-    
     def _get_ipc_codes(self, abstract: str) -> List[str]:
         """Get IPC codes using LLM."""
         if not OPENROUTER_API_KEY:
-            return ["G06F", "H04L"]
+            return []
         
         prompt = f"""Identify 5 IPC codes for this invention:
 
@@ -1083,116 +920,7 @@ Example: G06F 17/00 - Data processing"""
         except:
             pass
         
-        return ["G06F", "H04L"]
-    
-    def _calculate_scores(self, patents: List[PatentResult], abstract: str = "") -> Tuple[float, RiskLevel, float]:
-        """
-        Calculate novelty score using LLM-based analysis.
-        Compares invention against found patents to determine true novelty.
-        """
-        if not patents:
-            return 85.0, RiskLevel.LOW, 60.0
-        
-        verified_count = sum(1 for p in patents if p.verified)
-        
-        # Use LLM for accurate novelty assessment
-        if OPENROUTER_API_KEY and abstract:
-            novelty, risk = self._llm_novelty_analysis(abstract, patents)
-        else:
-            # Fallback: formula-based (less accurate)
-            max_sim = max(p.similarity_score for p in patents)
-            avg_sim = sum(p.similarity_score for p in patents[:5]) / min(5, len(patents))
-            novelty = max(10, 100 - max_sim * 0.8 - avg_sim * 0.2)
-            
-            if max_sim >= 80:
-                risk = RiskLevel.CRITICAL
-            elif max_sim >= 65:
-                risk = RiskLevel.HIGH
-            elif max_sim >= 45:
-                risk = RiskLevel.MEDIUM
-            else:
-                risk = RiskLevel.LOW
-        
-        # Confidence (based on verification and sources)
-        confidence = min(95, 50 + verified_count * 8 + len(patents) * 2)
-        
-        return novelty, risk, confidence
-    
-    def _llm_novelty_analysis(self, abstract: str, patents: List[PatentResult]) -> Tuple[float, RiskLevel]:
-        """
-        Use LLM to analyze novelty by comparing invention against found patents.
-        Returns accurate novelty score based on actual technical comparison.
-        """
-        # Build patent summaries for comparison
-        patent_summaries = "\n".join([
-            f"{i+1}. {p.patent_number}: {p.title[:60]} - {p.abstract[:100]}..."
-            for i, p in enumerate(patents[:6]) if p.title or p.abstract
-        ])
-        
-        if not patent_summaries:
-            return 75.0, RiskLevel.LOW
-        
-        prompt = f"""You are a patent examiner analyzing novelty. Compare this invention against the prior art patents found.
-
-INVENTION ABSTRACT:
-{abstract[:500]}
-
-PRIOR ART PATENTS FOUND:
-{patent_summaries}
-
-Analyze and provide:
-1. NOVELTY SCORE (0-100): How novel is this invention compared to prior art?
-   - 0-30: Very similar to existing patents (CRITICAL risk)
-   - 31-50: Substantial overlap with prior art (HIGH risk)  
-   - 51-70: Some overlap but has distinguishing features (MEDIUM risk)
-   - 71-85: Mostly novel with minor overlaps (LOW risk)
-   - 86-100: Highly novel, no significant prior art found (VERY LOW risk)
-
-2. RISK LEVEL: CRITICAL, HIGH, MEDIUM, or LOW
-
-3. KEY DIFFERENCES: What makes this invention different from the prior art?
-
-Format your response EXACTLY as:
-NOVELTY_SCORE: [number]
-RISK_LEVEL: [level]
-KEY_DIFFERENCES: [brief list]"""
-
-        try:
-            response = self._llm_call(prompt, max_tokens=300, temperature=0.1)
-            if response:
-                # Parse novelty score
-                score_match = re.search(r'NOVELTY_SCORE:\s*(\d+)', response)
-                novelty = float(score_match.group(1)) if score_match else 60.0
-                novelty = max(10, min(100, novelty))  # Clamp to 10-100
-                
-                # Parse risk level
-                risk_match = re.search(r'RISK_LEVEL:\s*(CRITICAL|HIGH|MEDIUM|LOW)', response, re.IGNORECASE)
-                if risk_match:
-                    risk_str = risk_match.group(1).upper()
-                    risk = {
-                        'CRITICAL': RiskLevel.CRITICAL,
-                        'HIGH': RiskLevel.HIGH,
-                        'MEDIUM': RiskLevel.MEDIUM,
-                        'LOW': RiskLevel.LOW
-                    }.get(risk_str, RiskLevel.MEDIUM)
-                else:
-                    # Derive risk from novelty score
-                    if novelty < 30:
-                        risk = RiskLevel.CRITICAL
-                    elif novelty < 50:
-                        risk = RiskLevel.HIGH
-                    elif novelty < 70:
-                        risk = RiskLevel.MEDIUM
-                    else:
-                        risk = RiskLevel.LOW
-                
-                return novelty, risk
-                
-        except Exception as e:
-            print(f"   LLM novelty analysis error: {e}")
-        
-        # Fallback
-        return 60.0, RiskLevel.MEDIUM
+        return []
     
     def _llm_call(self, prompt: str, max_tokens: int = 500, temperature: float = 0.2) -> Optional[str]:
         """Make LLM API call."""
@@ -1221,15 +949,12 @@ KEY_DIFFERENCES: [brief list]"""
     def _empty_result(self, message: str) -> PriorArtResult:
         """Return empty result with error message."""
         return PriorArtResult(
-            novelty_score=50,
-            risk_level=RiskLevel.MEDIUM,
             patents=[],
             ipc_codes=[],
             analysis=message,
             recommendations=["Provide longer abstract"],
             search_terms=[],
-            sources_used=[],
-            confidence=0
+            sources_used=[]
         )
 
 
@@ -1244,9 +969,9 @@ def enterprise_prior_art_check(abstract: str) -> Dict:
     
     return {
         "status": "success",
-        "novelty_score": result.novelty_score,
-        "risk_level": result.risk_level.value,
-        "confidence": result.confidence,
+        "novelty_score": None,
+        "risk_level": None,
+        "confidence": None,
         "patents_found": [p.to_dict() for p in result.patents],
         "ipc_codes": result.ipc_codes,
         "analysis": result.analysis,
@@ -1254,90 +979,54 @@ def enterprise_prior_art_check(abstract: str) -> Dict:
         "search_terms_used": result.search_terms,
         "sources_used": result.sources_used,
         "search_links": {
-            "google_patents": f"https://patents.google.com/?q={'+'.join(result.search_terms[:5])}",
-            "espacenet": f"https://worldwide.espacenet.com/patent/search?q={'+'.join(result.search_terms[:5])}",
+            "google_patents": f"https://patents.google.com/?q={quote_plus(' '.join(result.search_terms[:5]))}",
+            "espacenet": f"https://worldwide.espacenet.com/patent/search?q={quote_plus(' '.join(result.search_terms[:5]))}",
             "inpass_india": "https://iprsearch.ipindia.gov.in/publicsearch"
         }
     }
 
 
 def format_enterprise_report(results: Dict) -> str:
-    """Format enterprise report for display."""
-    if results.get("status") != "success":
-        return f"❌ Error: {results.get('message', 'Unknown error')}"
-    
-    lines = []
-    lines.append("=" * 75)
-    lines.append("📋 ENTERPRISE PRIOR ART SEARCH REPORT")
-    lines.append("=" * 75)
-    
-    # Scores
-    novelty = results.get("novelty_score", 50)
-    risk = results.get("risk_level", "MEDIUM")
-    confidence = results.get("confidence", 50)
-    
-    n_emoji = "🟢" if novelty >= 70 else "🟡" if novelty >= 40 else "🔴"
-    r_emoji = {"LOW": "🟢", "MEDIUM": "🟡", "HIGH": "🔴", "CRITICAL": "⛔"}.get(risk, "🟡")
-    
-    lines.append(f"\n{n_emoji} NOVELTY SCORE: {novelty:.0f}/100")
-    lines.append(f"{r_emoji} RISK LEVEL: {risk}")
-    lines.append(f"🔒 CONFIDENCE: {confidence:.0f}%")
-    
-    # Patents
+    """Format the search evidence and comparison for download."""
+    if results.get("status") == "error":
+        return results.get("message", "Search failed.")
+
     patents = results.get("patents_found", [])
-    if patents:
-        lines.append(f"\n📑 SIMILAR PATENTS ({len(patents)}):\n")
-        for p in patents[:10]:
-            sim = p.get("similarity_score", 0)
-            emoji = "🔴" if sim >= 70 else "🟡" if sim >= 40 else "🟢"
-            verified = "✓" if p.get("verified") else ""
-            lines.append(f"   {emoji} {p['patent_number']} ({sim:.0f}%) {verified}")
-            lines.append(f"      📌 {p.get('title', 'N/A')[:55]}")
-            if p.get("assignee"):
-                lines.append(f"      🏢 {p['assignee'][:40]}")
-            lines.append(f"      🔗 {p.get('url', '')[:60]}")
-            lines.append("")
-    
-    # IPC
-    ipc = results.get("ipc_codes", [])
-    if ipc:
-        lines.append(f"📂 IPC CODES: {', '.join(ipc)}")
-    
-    # Sources
-    sources = results.get("sources_used", [])
-    if sources:
-        lines.append(f"📡 SOURCES: {', '.join(sources)}")
-    
-    # Analysis
-    analysis = results.get("analysis", "")
-    if analysis:
-        lines.append(f"\n📝 ANALYSIS:\n{analysis[:600]}")
-    
-    # Recommendations
-    recs = results.get("recommendations", [])
-    if recs:
-        lines.append("\n💡 RECOMMENDATIONS:")
-        for r in recs[:5]:
-            lines.append(f"   • {r}")
-    
-    # Links
-    links = results.get("search_links", {})
-    if links:
-        lines.append("\n🔗 VERIFY AT:")
-        for name, url in list(links.items())[:4]:
-            lines.append(f"   • {name}: {url[:55]}...")
-    
-    lines.append("\n" + "=" * 75)
-    lines.append("Disclaimer:")
-    lines.append("This system provides automated prior art discovery and comparative analysis") 
-    lines.append("using verified patent databases. Similarity scores, novelty scores, and legal") 
-    lines.append("assessments are indicative and intended to assist human review. Final") 
-    lines.append("patentability determination must be performed by a qualified patent professional") 
-    lines.append("or patent office.")
-    lines.append("=" * 75)
-    lines.append("✅ Enterprise search complete | Multi-source verified")
-    lines.append("=" * 75)
-    
+    confirmed_count = sum(bool(p.get("verified")) for p in patents)
+    lines = [
+        "Prior-Art Search Report",
+        f"Confirmed publication records: {confirmed_count}",
+        f"Unconfirmed leads: {len(patents) - confirmed_count}",
+    ]
+    if results.get("search_terms_used"):
+        lines.append(f"Search terms: {', '.join(results['search_terms_used'])}")
+    if not patents and results.get("analysis"):
+        lines.append(results["analysis"])
+
+    for patent in patents:
+        state = "publication confirmed" if patent.get("verified") else "unconfirmed lead"
+        score = patent.get("similarity_score")
+        similarity = f" · {score:.0f}% text similarity" if score is not None else ""
+        lines.append(f"\n{patent['patent_number']} · {state}{similarity}")
+        lines.append(patent.get("title", ""))
+        if patent.get("source"):
+            lines.append(f"Source: {patent['source']}")
+        link = patent.get("url") or patent.get("link")
+        if link:
+            lines.append(link)
+        if patent.get("abstract"):
+            lines.append(patent["abstract"])
+
+    if results.get("ipc_codes"):
+        lines.append(f"\nSuggested IPC codes: {', '.join(results['ipc_codes'])}")
+    if results.get("comparison"):
+        lines.extend(["\nTechnical Comparison", results["comparison"]])
+    if results.get("search_links"):
+        lines.append("\nPatent Databases")
+        for name, url in results["search_links"].items():
+            lines.append(f"{name}: {url}")
+
+    lines.append("\nCompare the cited publications with the invention before making a filing decision.")
     return "\n".join(lines)
 
 

@@ -19,7 +19,7 @@ class PatentResult:
     abstract: str = ""
     assignee: str = ""
     url: str = ""
-    verified: bool = True
+    verified: bool = False
 
 
 class GooglePatentsBrowser:
@@ -56,7 +56,7 @@ class GooglePatentsBrowser:
                 patents = self._extract_patents(content, max_results)
                 
                 # Get details for top patents
-                for i, patent in enumerate(patents[:5]):
+                for patent in patents[:5]:
                     try:
                         await page.goto(f"https://patents.google.com/patent/{patent.patent_number}", timeout=15000)
                         await asyncio.sleep(1)
@@ -66,8 +66,10 @@ class GooglePatentsBrowser:
                         abstract = await page.evaluate("document.querySelector('meta[name=\"DC.description\"]')?.content || ''")
                         assignee = await page.evaluate("document.querySelector('meta[name=\"DC.contributor\"]')?.content || ''")
                         
-                        if title:
-                            patent.title = title[:150]
+                        if not title.strip():
+                            continue
+                        patent.title = title.strip()[:150]
+                        patent.verified = True
                         if abstract:
                             patent.abstract = abstract[:300]
                         if assignee:
@@ -76,7 +78,7 @@ class GooglePatentsBrowser:
                         continue
                 
                 await browser.close()
-                print(f"✅ Found {len(patents)} verified patents")
+                print(f"Found {len(patents)} leads, including {sum(p.verified for p in patents)} confirmed records")
                 
         except Exception as e:
             print(f"⚠️ Browser search error: {e}")
@@ -116,7 +118,7 @@ def search_patents_browser(query: str, max_results: int = 10) -> List[Dict]:
     """
     Search Google Patents with browser automation.
     
-    Returns list of verified patent dicts.
+    Returns candidate patents and their publication lookup status.
     """
     searcher = GooglePatentsBrowser(headless=True)
     

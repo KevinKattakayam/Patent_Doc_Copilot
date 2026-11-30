@@ -1,4 +1,8 @@
-# Add these to your .dockerignore:
+# Local credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
 
 # Python virtual environments
 .venv/
@@ -33,6 +37,9 @@ data/*
 *.pdf
 *.docx
 generated_patent.*
+generated_diagrams/
+generated_drawings/
+generated_images/
 
 # Llama.cpp builds/binaries if present
 llama.cpp/build/

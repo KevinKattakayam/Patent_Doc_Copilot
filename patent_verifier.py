@@ -187,8 +187,7 @@ Provide: Compliance Status, Score (X/10), Issues, Recommendations.""",
         return "\n".join(report)
         
     except Exception as e:
-        import traceback
-        return f"❌ CrewAI Error:\n{traceback.format_exc()}"
+        raise RuntimeError(f"CrewAI verification failed: {e}") from e
 
 
 if __name__ == "__main__":

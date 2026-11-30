@@ -90,7 +90,8 @@ class PreCADDrawingGenerator:
     - Claim-drawing mapping must be validated
     """
     
-    def __init__(self, abstract: str, claim_1_text: str = None, components: Dict = None):
+    def __init__(self, abstract: str, claim_1_text: str = None, components: Dict = None,
+                 *, output_dir: str = "generated_drawings"):
         """
         Initialize generator. Will FAIL if input is insufficient.
         
@@ -121,7 +122,7 @@ class PreCADDrawingGenerator:
             )
         
         self.reference_numerals = self._assign_reference_numerals()
-        self.output_dir = "generated_drawings"
+        self.output_dir = output_dir
         os.makedirs(self.output_dir, exist_ok=True)
         
         self.width = 1000
@@ -633,7 +634,8 @@ RobustPatentDrawingGenerator = PreCADDrawingGenerator
 
 
 def generate_patent_drawings(abstract: str = "", claim_1_text: str = None,
-                            components: Dict = None, **kwargs) -> Dict:
+                            components: Dict = None, *,
+                            output_dir: str = "generated_drawings", **kwargs) -> Dict:
     """
     Generate pre-CAD patent drawing drafts.
     
@@ -647,13 +649,13 @@ def generate_patent_drawings(abstract: str = "", claim_1_text: str = None,
             "brief_description": "",
             "reference_numerals": {},
             "warnings": ["MANUAL DRAWING REQUIRED: No input provided."],
-            "output_directory": "generated_drawings",
+            "output_directory": output_dir,
             "success": False,
             "error": "No abstract or claims provided. Cannot generate drawings."
         }
     
     try:
-        gen = PreCADDrawingGenerator(abstract, claim_1_text, components)
+        gen = PreCADDrawingGenerator(abstract, claim_1_text, components, output_dir=output_dir)
         drawings = gen.generate_all_drawings()
         brief_desc = gen.generate_brief_description(drawings)
         
@@ -686,7 +688,7 @@ def generate_patent_drawings(abstract: str = "", claim_1_text: str = None,
             "brief_description": "",
             "reference_numerals": {},
             "warnings": [str(e)],
-            "output_directory": "generated_drawings",
+            "output_directory": output_dir,
             "success": False,
             "error": str(e)
         }
@@ -697,7 +699,7 @@ def generate_patent_drawings(abstract: str = "", claim_1_text: str = None,
             "brief_description": "",
             "reference_numerals": {},
             "warnings": [f"Drawing generation failed: {str(e)}"],
-            "output_directory": "generated_drawings",
+            "output_directory": output_dir,
             "success": False,
             "error": str(e)
         }
